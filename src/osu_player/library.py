@@ -14,6 +14,12 @@ from .detector import (
     resolve_stable_songs_dir,
 )
 from .lazer_loader import load_lazer_library
+from .library_cache import (
+    LibraryCacheEntry,
+    compute_source_fingerprints,
+    load_library_cache,
+    save_library_cache,
+)
 from .models import DifficultyTrack, LibraryCollection, LibraryScanResult, SongItem
 from .osu_db_parser import parse_collection_db, parse_osu_db, scan_songs_folder
 from .osu_parser import (
@@ -224,74 +230,138 @@ def enrich_difficulty(song: SongItem, diff: Optional[DifficultyTrack] = None) ->
         discover_song_backgrounds(song)
 
 
+def _map_collections_onto_songs(
+    all_songs: List[SongItem],
+    all_collections: List[LibraryCollection],
+) -> None:
+    for s in all_songs:
+        s.collections.clear()
+    if not all_collections or not all_songs:
+        return
+    md5_to_songs: Dict[str, List[SongItem]] = {}
+    for s in all_songs:
+        for d in s.difficulties:
+            if d.md5_hash:
+                md5_to_songs.setdefault(d.md5_hash, []).append(s)
+    for col in all_collections:
+        col_key = col.key
+        for h in col.md5_hashes:
+            for s in md5_to_songs.get(h, ()):
+                if s.source == col.source:
+                    s.collections.add(col_key)
+
+
+def _scan_stable_only(
+    stable_path: str,
+    db_path: str,
+    stable_songs_dir: str,
+    progress_cb: Optional[Callable[[int, int, str], None]] = None,
+) -> tuple[List[SongItem], List[LibraryCollection], List[str]]:
+    warnings: List[str] = []
+    stable_songs: List[SongItem] = []
+    stable_cols: List[LibraryCollection] = []
+    if not stable_path or not is_valid_stable_dir(stable_path):
+        return stable_songs, stable_cols, warnings
+
+    if db_path and os.path.isfile(db_path):
+        try:
+            stable_songs = parse_osu_db(db_path, stable_songs_dir, progress_cb=progress_cb)
+        except Exception as exc:
+            warnings.append(f"osu!.db 讀取失敗，改用資料夾直接掃描：{exc}")
+            stable_songs = scan_songs_folder(stable_songs_dir, progress_cb=progress_cb)
+    else:
+        stable_songs = scan_songs_folder(stable_songs_dir, progress_cb=progress_cb)
+
+    col_db_path = os.path.join(os.path.dirname(db_path) if db_path else stable_path, "collection.db")
+    if os.path.isfile(col_db_path):
+        try:
+            stable_cols.extend(parse_collection_db(col_db_path))
+        except Exception as exc:
+            warnings.append(f"讀取 collection.db 失敗：{exc}")
+
+    return stable_songs, stable_cols, warnings
+
+
 def scan_library(
     cfg: AppConfig,
     progress_cb: Optional[Callable[[int, int, str], None]] = None,
+    use_cache: bool = False,
+    force_full: bool = False,
+    cached_cb: Optional[Callable[[LibraryScanResult], None]] = None,
 ) -> LibraryScanResult:
-    """Scan both osu!stable and osu!lazer libraries according to config (with auto-detection)."""
-    warnings: List[str] = []
-    all_songs: List[SongItem] = []
-    all_collections: List[LibraryCollection] = []
+    """Scan osu!stable & osu!lazer libraries with optional instant local cache & per-source incremental refresh."""
+    stable_fp, lazer_fp, (stable_path, db_path, stable_songs_dir, lazer_path) = compute_source_fingerprints(cfg)
 
-    stable_path = cfg.stable_path.strip()
-    if cfg.enable_stable:
-        if not stable_path or not is_valid_stable_dir(stable_path):
-            detected = detect_osu_stable()
-            if detected:
-                stable_path = detected
-    lazer_path = cfg.lazer_path.strip()
-    if cfg.enable_lazer:
-        if not lazer_path or not is_valid_lazer_dir(lazer_path):
-            detected = detect_osu_lazer()
-            if detected:
-                lazer_path = detected
+    cached_entry: Optional[LibraryCacheEntry] = None
+    if use_cache and not force_full:
+        cached_entry = load_library_cache()
+        if cached_entry is not None:
+            stable_unchanged = cached_entry.stable_fp == stable_fp
+            lazer_unchanged = cached_entry.lazer_fp == lazer_fp
+            if stable_unchanged and lazer_unchanged:
+                return cached_entry.result
 
-    stable_songs: List[SongItem] = []
-    stable_songs_dir = ""
-    if cfg.enable_stable and stable_path and is_valid_stable_dir(stable_path):
-        db_path, stable_songs_dir = resolve_stable_songs_dir(stable_path)
-        if db_path and os.path.isfile(db_path):
-            try:
-                stable_songs = parse_osu_db(db_path, stable_songs_dir, progress_cb=progress_cb)
-            except Exception as exc:
-                warnings.append(f"osu!.db 讀取失敗，改用資料夾直接掃描：{exc}")
-                stable_songs = scan_songs_folder(stable_songs_dir, progress_cb=progress_cb)
-        else:
-            stable_songs = scan_songs_folder(stable_songs_dir, progress_cb=progress_cb)
+            # Emit cached library immediately so UI is usable in <0.3s while changed source updates
+            if cached_cb is not None:
+                cached_cb(cached_entry.result)
 
-        # Load stable collections
-        col_db_path = os.path.join(os.path.dirname(db_path) if db_path else stable_path, "collection.db")
-        if os.path.isfile(col_db_path):
-            try:
-                all_collections.extend(parse_collection_db(col_db_path))
-            except Exception as exc:
-                warnings.append(f"讀取 collection.db 失敗：{exc}")
+            # Incremental update: only rescan whichever source actually changed (never mutating cached items!)
+            warnings: List[str] = []
+            if stable_unchanged:
+                stable_songs = [s for s in cached_entry.result.songs if s.source == "stable"]
+                stable_cols = [c for c in cached_entry.result.collections if c.source == "stable"]
+            else:
+                stable_songs, stable_cols, s_warns = _scan_stable_only(
+                    stable_path, db_path, stable_songs_dir, progress_cb=progress_cb
+                )
+                _map_collections_onto_songs(stable_songs, stable_cols)
+                warnings.extend(s_warns)
+
+            if lazer_unchanged:
+                lazer_songs = [s for s in cached_entry.result.songs if s.source == "lazer"]
+                lazer_cols = [c for c in cached_entry.result.collections if c.source == "lazer"]
+            else:
+                if lazer_path:
+                    lazer_songs, lazer_cols, l_warns = load_lazer_library(lazer_path, progress_cb=progress_cb)
+                    _map_collections_onto_songs(lazer_songs, lazer_cols)
+                    warnings.extend(l_warns)
+                else:
+                    lazer_songs, lazer_cols = [], []
+
+            all_songs = stable_songs + lazer_songs
+            all_collections = stable_cols + lazer_cols
+
+            res = LibraryScanResult(
+                songs=all_songs,
+                collections=all_collections,
+                stable_path=stable_path,
+                stable_songs_dir=stable_songs_dir,
+                lazer_path=lazer_path,
+                stable_count=len(stable_songs),
+                lazer_count=len(lazer_songs),
+                warnings=warnings,
+            )
+            save_library_cache(stable_fp, lazer_fp, res)
+            return res
+
+    # Full fresh scan
+    warnings = []
+    stable_songs, stable_cols, s_warns = _scan_stable_only(
+        stable_path, db_path, stable_songs_dir, progress_cb=progress_cb
+    )
+    warnings.extend(s_warns)
 
     lazer_songs: List[SongItem] = []
-    if cfg.enable_lazer and lazer_path and is_valid_lazer_dir(lazer_path):
-        l_songs, l_cols, l_warns = load_lazer_library(lazer_path, progress_cb=progress_cb)
-        lazer_songs = l_songs
-        all_collections.extend(l_cols)
+    lazer_cols: List[LibraryCollection] = []
+    if lazer_path:
+        lazer_songs, lazer_cols, l_warns = load_lazer_library(lazer_path, progress_cb=progress_cb)
         warnings.extend(l_warns)
 
-    all_songs.extend(stable_songs)
-    all_songs.extend(lazer_songs)
+    all_songs = stable_songs + lazer_songs
+    all_collections = stable_cols + lazer_cols
+    _map_collections_onto_songs(all_songs, all_collections)
 
-    # Map collections onto songs by MD5 hash
-    if all_collections and all_songs:
-        md5_to_songs: Dict[str, List[SongItem]] = {}
-        for s in all_songs:
-            for d in s.difficulties:
-                if d.md5_hash:
-                    md5_to_songs.setdefault(d.md5_hash, []).append(s)
-        for col in all_collections:
-            col_key = col.key
-            for h in col.md5_hashes:
-                for s in md5_to_songs.get(h, ()):
-                    if s.source == col.source:
-                        s.collections.add(col_key)
-
-    return LibraryScanResult(
+    res = LibraryScanResult(
         songs=all_songs,
         collections=all_collections,
         stable_path=stable_path,
@@ -301,3 +371,6 @@ def scan_library(
         lazer_count=len(lazer_songs),
         warnings=warnings,
     )
+    if use_cache:
+        save_library_cache(stable_fp, lazer_fp, res)
+    return res

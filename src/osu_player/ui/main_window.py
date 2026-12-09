@@ -52,14 +52,22 @@ _AUTO_MINI_H = 350
 
 class _LibraryScanWorker(QObject):
     progress = Signal(int, int, str)
+    cachedLoaded = Signal(object)
     finished = Signal(object)
 
-    def __init__(self, cfg: AppConfig) -> None:
+    def __init__(self, cfg: AppConfig, force_full: bool = False) -> None:
         super().__init__()
         self._cfg = cfg
+        self._force_full = force_full
 
     def run(self) -> None:
-        res = scan_library(self._cfg, progress_cb=lambda cur, tot, msg: self.progress.emit(cur, tot, msg))
+        res = scan_library(
+            self._cfg,
+            progress_cb=lambda cur, tot, msg: self.progress.emit(cur, tot, msg),
+            use_cache=True,
+            force_full=self._force_full,
+            cached_cb=lambda cached_res: self.cachedLoaded.emit(cached_res),
+        )
         self.finished.emit(res)
 
 
@@ -259,7 +267,7 @@ class OsuMusicPlayerWindow(QMainWindow):
 
         self.btn_rescan = QPushButton()
         self.btn_rescan.setObjectName("topBtn")
-        self.btn_rescan.clicked.connect(self.start_library_scan)
+        self.btn_rescan.clicked.connect(lambda: self.start_library_scan(force_full=True))
         h_lay.addWidget(self.btn_rescan)
 
         self.btn_about = QPushButton()
@@ -1262,19 +1270,21 @@ class OsuMusicPlayerWindow(QMainWindow):
         self.mini_btn_play.set_nc_mode(is_nc)
 
     # --- Library Scanning ---
-    def start_library_scan(self) -> None:
+    def start_library_scan(self, force_full: bool = False) -> None:
         if self._scan_thread is not None and self._scan_thread.isRunning():
             return
         L = self._cfg.language
         self.btn_rescan.setEnabled(False)
         self.lbl_conn_status.setText(tr(L, "scanning_library"))
-        self.lbl_song_count.setText(tr(L, "scanning_wait"))
+        if not self._all_songs:
+            self.lbl_song_count.setText(tr(L, "scanning_wait"))
 
         thread = QThread(self)
-        worker = _LibraryScanWorker(self._cfg)
+        worker = _LibraryScanWorker(self._cfg, force_full=force_full)
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
         worker.progress.connect(self._on_scan_progress)
+        worker.cachedLoaded.connect(self._on_cached_loaded)
         worker.finished.connect(self._on_scan_finished)
         worker.finished.connect(thread.quit)
         thread.finished.connect(worker.deleteLater)
@@ -1292,10 +1302,26 @@ class OsuMusicPlayerWindow(QMainWindow):
     def _on_scan_progress(self, cur: int, total: int, message: str) -> None:
         self.lbl_conn_status.setText(message)
 
+    def _on_cached_loaded(self, res: LibraryScanResult) -> None:
+        self.load_scan_result(res)
+        self.lbl_conn_status.setText(tr(self._cfg.language, "updating_library_bg"))
+
     def load_scan_result(self, res: LibraryScanResult) -> None:
         self._last_scan_res = res
         self._all_songs = res.songs
         self._collections = res.collections
+
+        # Preserve active song reference & selected background smoothly across background refreshes
+        if self._current_song is not None:
+            cur_uid = self._current_song.uid
+            for s in self._all_songs:
+                if s.uid == cur_uid:
+                    if self._current_song.backgrounds_scanned and not s.backgrounds_scanned:
+                        s.background_paths = list(self._current_song.background_paths)
+                        s.selected_bg_index = self._current_song.selected_bg_index
+                        s.backgrounds_scanned = True
+                    self._current_song = s
+                    break
 
         if res.stable_path and not self._cfg.stable_path:
             self._cfg.stable_path = res.stable_path
@@ -1304,7 +1330,7 @@ class OsuMusicPlayerWindow(QMainWindow):
         save_config(self._cfg)
 
         self._refresh_connection_pill()
-        self._rebuild_collection_combo()
+        self._rebuild_collection_combo(preserve_key=self.combo_collection.currentData() or "")
         self._apply_filter_and_sort()
 
         L = self._cfg.language
@@ -1689,7 +1715,7 @@ class OsuMusicPlayerWindow(QMainWindow):
                 self._apply_language()
             self._refresh_now_playing_ui()
             if dlg.paths_changed:
-                self.start_library_scan()
+                self.start_library_scan(force_full=True)
 
     def closeEvent(self, event) -> None:  # noqa: N802
         save_config(self._cfg)

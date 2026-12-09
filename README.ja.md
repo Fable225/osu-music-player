@@ -6,7 +6,7 @@
 
 **ローカルの `osu!stable`・`osu!lazer` ライブラリに直接接続する、ブルー＆ブラック基調のミニマルな Windows デスクトップ音楽プレイヤー。**
 
-[![Release](https://img.shields.io/badge/Release-v1.0.0-2f8cff?style=flat-square)](https://github.com/Fable225/osu-music-player/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v1.1.0-2f8cff?style=flat-square)](https://github.com/Fable225/osu-music-player/releases/latest)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20x64-0d111a?style=flat-square)](https://github.com/Fable225/osu-music-player/releases/latest)
 [![osu! Support](https://img.shields.io/badge/osu!-stable%20%26%20lazer-2f8cff?style=flat-square)](#-主な機能)
 [![License](https://img.shields.io/badge/License-MIT-0d111a?style=flat-square)](LICENSE)
@@ -34,6 +34,7 @@ https://github.com/user-attachments/assets/4338b357-c31d-4fc5-8bfe-3a0dec2df5d4
 - **`osu!stable` と `osu!lazer` の統合ライブラリ読み込み**
   - **`osu!stable`**：インストール先および `osu!.<user>.cfg` のカスタム `BeatmapDirectory` を自動検出し、`osu!.db`（`20250107+` の新 float32 スターレート形式に対応）と `collection.db` を高速読み込み。`Songs` フォルダ直接指定にも対応。
   - **`osu!lazer`**：`%AppData%\osu` や `storage.ini` を自動検出し、読み取り専用スナップショットで `client.realm`・`files/` 内のハッシュ化ファイル・コレクションを安全に読み込み（`osu!lazer` 起動中でもロックせず利用可能）。
+  - **高速ライブラリキャッシュ＆差分更新（`v1.1.0`）**：スキャン結果をローカルキャッシュし、`osu!.db`・`collection.db`・`client.realm` の変更を個別に監視。次回起動時は（高速フォルダ版・単一ファイル版ともに）15,000 曲以上を **約 0.5 秒**で即時読み込み、変更があった側だけを再生を止めずにバックグラウンド更新します。
 - **原曲名・アーティストの原文表示**
   - UI 言語にかかわらず、曲名とアーティストは常に原文（`TitleUnicode` / `ArtistUnicode`）で表示。設定からローマ字サブタイトルの追加表示も切り替えられます。
 - **全画面背景アートワーク＆複数背景の切替**
@@ -71,8 +72,8 @@ https://github.com/user-attachments/assets/4338b357-c31d-4fc5-8bfe-3a0dec2df5d4
 
 | エディション | ファイル名 | 特徴 |
 | --- | --- | --- |
-| **高速フォルダ版（推奨）** | `OsuMusicPlayer-v1.0.0-win64-FastPortable.zip` | **即座に起動（1 秒未満）**。任意のフォルダに展開して `OsuMusicPlayer.exe` を実行してください。 |
-| **単一ファイル版** | `OsuMusicPlayer-v1.0.0-win64-SingleFile.exe` | 持ち運びやすい単一 `.exe`（起動時にスプラッシュ画面を表示し、数秒かけて内部展開します）。 |
+| **高速フォルダ版（推奨）** | `OsuMusicPlayer-v1.1.0-win64-FastPortable.zip` | **即座に起動（1 秒未満＋キャッシュ高速読込）**。任意のフォルダに展開して `OsuMusicPlayer.exe` を実行してください。 |
+| **単一ファイル版** | `OsuMusicPlayer-v1.1.0-win64-SingleFile.exe` | 持ち運びやすい単一 `.exe`（展開後のライブラリ読込は同じく約 0.5 秒キャッシュ対応）。 |
 
 > **補足**：どちらのバージョンにも Qt・FFmpeg・`osu!lazer` Realm リーダーが同梱されています。
 

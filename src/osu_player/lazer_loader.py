@@ -106,6 +106,7 @@ def load_lazer_library(
 
         raw_files: Dict[str, str] = bset.get("files") or {}
         files_map: Dict[str, str] = {}
+        bg_files_map: Dict[str, str] = {}
         hash_to_disk: Dict[str, str] = {}
         for logical_fn, fhash in raw_files.items():
             disk_path = _hash_to_file_path(files_dir, fhash)
@@ -113,6 +114,8 @@ def load_lazer_library(
                 norm_fn = logical_fn.replace("\\", "/").strip().lstrip("/").lower()
                 files_map[norm_fn] = disk_path
                 hash_to_disk[fhash.lower()] = disk_path
+                if norm_fn.endswith((".jpg", ".jpeg", ".png", ".bmp", ".webp", ".gif", ".tif", ".tiff")):
+                    bg_files_map[norm_fn] = disk_path
 
         beatmaps = bset.get("beatmaps") or []
         if not beatmaps:
@@ -170,7 +173,7 @@ def load_lazer_library(
                 ruleset=(bm.get("ruleset") or "osu").strip() or "osu",
                 initial_bpm=float(bm.get("bpm") or 0.0),
                 osu_parsed=False,
-                lazer_files_map=files_map,
+                lazer_files_map=bg_files_map if bg_files_map else None,
             )
 
             akey = audio_path.lower()

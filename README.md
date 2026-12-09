@@ -6,7 +6,7 @@
 
 **A minimalist Windows desktop music player connecting directly to your local `osu!stable` and `osu!lazer` libraries.**
 
-[![Release](https://img.shields.io/badge/Release-v1.0.0-2f8cff?style=flat-square)](https://github.com/Fable225/osu-music-player/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v1.1.0-2f8cff?style=flat-square)](https://github.com/Fable225/osu-music-player/releases/latest)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20x64-0d111a?style=flat-square)](https://github.com/Fable225/osu-music-player/releases/latest)
 [![osu! Support](https://img.shields.io/badge/osu!-stable%20%26%20lazer-2f8cff?style=flat-square)](#-features)
 [![License](https://img.shields.io/badge/License-MIT-0d111a?style=flat-square)](LICENSE)
@@ -34,6 +34,7 @@ https://github.com/user-attachments/assets/4338b357-c31d-4fc5-8bfe-3a0dec2df5d4
 - **Unified `osu!stable` & `osu!lazer` Library Support**
   - **`osu!stable`**: Automatically detects your local installation (or custom `BeatmapDirectory` in `osu!.<user>.cfg`), reads `osu!.db` (including the `20250107+` float32 star-rating format) and `collection.db`, or scans a `Songs` folder directly.
   - **`osu!lazer`**: Automatically detects `%AppData%\osu` and `storage.ini`, safely reading `client.realm`, hashed extensionless files in `files/`, and collections via a read-only snapshot — works even while `osu!lazer` is running without locking files.
+  - **Instant Smart Library Cache (`v1.1.0`)**: Caches your library locally with per-source change detection (`osu!.db` / `collection.db` / `client.realm`). Subsequent launches load 15,000+ songs in **~0.5 seconds** (in both Fast Folder and Single-File editions), and only rescan whichever source changed in the background without interrupting playback.
 - **Original Unicode Metadata**
   - Always displays authentic original-language song titles and artists (`TitleUnicode` & `ArtistUnicode`), with an optional romanized subtitle toggle in Settings.
 - **Full-Bleed Artwork & Multi-Background Switcher**
@@ -71,8 +72,8 @@ Download the latest Windows x64 build from [**GitHub Releases**](https://github.
 
 | Edition | File | Best For |
 | --- | --- | --- |
-| **Fast Portable Folder Edition (Recommended)** | `OsuMusicPlayer-v1.0.0-win64-FastPortable.zip` | **Instant launch** (< 1s startup). Unzip anywhere and run `OsuMusicPlayer.exe`. |
-| **Single-File Edition** | `OsuMusicPlayer-v1.0.0-win64-SingleFile.exe` | One self-contained `.exe` file with a minimalist startup splash screen (briefly unpacks on launch). |
+| **Fast Portable Folder Edition (Recommended)** | `OsuMusicPlayer-v1.1.0-win64-FastPortable.zip` | **Instant launch** (< 1s startup + cached library). Unzip anywhere and run `OsuMusicPlayer.exe`. |
+| **Single-File Edition** | `OsuMusicPlayer-v1.1.0-win64-SingleFile.exe` | One self-contained `.exe` with startup splash screen (uses the same instant library cache once unpacked). |
 
 > **Note**: Both editions include all required Qt, FFmpeg, and osu!lazer Realm reader components out of the box.
 

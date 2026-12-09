@@ -23,7 +23,9 @@ from PySide6.QtWidgets import QApplication
 from osu_player.bpm_tracker import BpmTracker, format_bpm
 from osu_player.detector import AppConfig
 from osu_player.lazer_loader import load_lazer_library
+import osu_player.library as library_mod
 from osu_player.library import enrich_difficulty, scan_library
+from osu_player.library_cache import clear_library_cache, get_library_cache_path
 from osu_player.models import TimingPoint
 from osu_player.osu_db_parser import parse_collection_db, parse_osu_db, scan_songs_folder
 from osu_player.osu_parser import parse_osu_backgrounds, parse_osu_file
@@ -491,6 +493,70 @@ Source: タナトスの誘惑
     return lazer_dir
 
 
+def test_library_cache_and_incremental_refresh(stable_root: str, lazer_dir: str) -> None:
+    clear_library_cache()
+    cfg = AppConfig(
+        stable_path=stable_root,
+        lazer_path=lazer_dir,
+        enable_stable=True,
+        enable_lazer=True,
+    )
+
+    calls = {"stable": 0, "lazer": 0}
+    orig_parse_db = library_mod.parse_osu_db
+    orig_load_lazer = library_mod.load_lazer_library
+
+    def spy_parse_db(*args, **kwargs):
+        calls["stable"] += 1
+        return orig_parse_db(*args, **kwargs)
+
+    def spy_load_lazer(*args, **kwargs):
+        calls["lazer"] += 1
+        return orig_load_lazer(*args, **kwargs)
+
+    library_mod.parse_osu_db = spy_parse_db
+    library_mod.load_lazer_library = spy_load_lazer
+    try:
+        # 1. Cold scan populates cache
+        r1 = scan_library(cfg, use_cache=True)
+        assert r1.stable_count == 2 and r1.lazer_count == 1
+        assert calls == {"stable": 1, "lazer": 1}, calls
+        assert os.path.isfile(get_library_cache_path())
+
+        # 2. Warm cached launch: ZERO database reads!
+        early_hits = []
+        r2 = scan_library(cfg, use_cache=True, cached_cb=lambda r: early_hits.append(r))
+        assert r2.stable_count == 2 and r2.lazer_count == 1
+        assert calls == {"stable": 1, "lazer": 1}, f"Expected zero rescans on cache hit, got {calls}"
+        assert len(early_hits) == 0, "Exact cache hit should not fire redundant early callback"
+
+        # 3. Touch osu!.db mtime -> ONLY stable rescans; lazer stays untouched from cache!
+        db_path = os.path.join(stable_root, "osu!.db")
+        st = os.stat(db_path)
+        os.utime(db_path, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000))
+        r3 = scan_library(cfg, use_cache=True, cached_cb=lambda r: early_hits.append(r))
+        assert r3.stable_count == 2 and r3.lazer_count == 1
+        assert len(early_hits) == 1, "Stale cache should emit cached library immediately while refreshing"
+        assert calls == {"stable": 2, "lazer": 1}, f"Only stable should rescan! Got {calls}"
+
+        # 4. Manual force_full rescan refreshes both
+        r4 = scan_library(cfg, use_cache=True, force_full=True)
+        assert r4.stable_count == 2 and r4.lazer_count == 1
+        assert calls == {"stable": 3, "lazer": 2}, calls
+
+        # 5. Corrupted cache file recovers gracefully
+        with open(get_library_cache_path(), "wb") as f:
+            f.write(b"NOT_A_VALID_PICKLE")
+        r5 = scan_library(cfg, use_cache=True)
+        assert r5.stable_count == 2 and r5.lazer_count == 1
+        assert calls == {"stable": 4, "lazer": 3}, calls
+    finally:
+        library_mod.parse_osu_db = orig_parse_db
+        library_mod.load_lazer_library = orig_load_lazer
+
+    print("[PASS] Smart library cache, incremental per-source refresh & corruption recovery tests")
+
+
 def test_gui_and_capture_screenshots(stable_root: str, lazer_dir: str, out_dir: str) -> None:
     app = QApplication.instance() or QApplication([])
     cfg = AppConfig(
@@ -675,6 +741,7 @@ if __name__ == "__main__":
         test_osu_parser_and_bpm_tracker(tmp)
         s_root = test_stable_db_both_versions_and_collections(tmp)
         l_dir = test_lazer_end_to_end(tmp)
+        test_library_cache_and_incremental_refresh(s_root, l_dir)
         shot_dir = os.path.join(PROJECT_ROOT, "tests", "screenshots")
         test_gui_and_capture_screenshots(s_root, l_dir, shot_dir)
         print("ALL TESTS PASSED!")
