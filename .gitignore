@@ -1,0 +1,31 @@
+# Build & packaging outputs
+build/
+dist/
+release_artifacts/
+*.log
+*.tmp
+
+# Python caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+
+# Downloaded NuGet packages (reproducible via lazer_reader/fetch_realm.py)
+vendor/
+lazer_reader/lib/*.dll
+lazer_reader/lib/*.exe
+
+# Local test & showcase render outputs
+tests/screenshots/
+tests/repro_exe.py
+scripts/
+OsuMusicPlayer_Showcase_EN.mp4
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

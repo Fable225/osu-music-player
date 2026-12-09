@@ -1,0 +1,682 @@
+"""Comprehensive end-to-end tests + visual screenshot verification for osu! Music Player."""
+from __future__ import annotations
+
+import hashlib
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+
+import imageio_ffmpeg
+from PIL import Image, ImageDraw, ImageFilter
+
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SRC_DIR = os.path.join(PROJECT_ROOT, "src")
+if SRC_DIR not in sys.path:
+    sys.path.insert(0, SRC_DIR)
+
+from PySide6.QtCore import QTimer
+from PySide6.QtWidgets import QApplication
+
+from osu_player.bpm_tracker import BpmTracker, format_bpm
+from osu_player.detector import AppConfig
+from osu_player.lazer_loader import load_lazer_library
+from osu_player.library import enrich_difficulty, scan_library
+from osu_player.models import TimingPoint
+from osu_player.osu_db_parser import parse_collection_db, parse_osu_db, scan_songs_folder
+from osu_player.osu_parser import parse_osu_backgrounds, parse_osu_file
+from osu_player.ui.about_dialog import AboutDialog
+from osu_player.ui.main_window import OsuMusicPlayerWindow
+from osu_player.ui.settings_dialog import SettingsDialog
+
+
+def _write_uleb128(val: int) -> bytes:
+    out = bytearray()
+    while True:
+        b = val & 0x7F
+        val >>= 7
+        if val != 0:
+            b |= 0x80
+        out.append(b)
+        if val == 0:
+            break
+    return bytes(out)
+
+
+def _write_osu_str(s: str) -> bytes:
+    if not s:
+        return b"\x00"
+    raw = s.encode("utf-8")
+    return b"\x0b" + _write_uleb128(len(raw)) + raw
+
+
+def _build_synthetic_osu_db(version: int, entries: list[dict]) -> bytes:
+    buf = bytearray()
+    buf += struct.pack("<i", version)
+    buf += struct.pack("<i", len(entries))  # folder_count
+    buf += b"\x01"  # account_unlocked
+    buf += struct.pack("<q", 0)  # unlock date
+    buf += _write_osu_str("TestPlayer")
+    buf += struct.pack("<i", len(entries))
+
+    for e in entries:
+        entry_buf = bytearray()
+        entry_buf += _write_osu_str(e["artist"])
+        entry_buf += _write_osu_str(e["artist_unicode"])
+        entry_buf += _write_osu_str(e["title"])
+        entry_buf += _write_osu_str(e["title_unicode"])
+        entry_buf += _write_osu_str(e["creator"])
+        entry_buf += _write_osu_str(e["difficulty"])
+        entry_buf += _write_osu_str(e["audio"])
+        entry_buf += _write_osu_str(e["md5"])
+        entry_buf += _write_osu_str(e["osu_file"])
+        entry_buf += struct.pack("<B", 4)  # ranked
+        entry_buf += struct.pack("<hhh", 100, 50, 2)
+        entry_buf += struct.pack("<q", 638500000000000000)  # ticks
+        entry_buf += struct.pack("<ffff", 9.0, 4.0, 6.0, 8.5)
+        entry_buf += struct.pack("<d", 1.8)
+        # 4 star rating dicts
+        for m in range(4):
+            if m == 0:
+                entry_buf += struct.pack("<i", 1)
+                if version >= 20250107:
+                    entry_buf += b"\x08" + struct.pack("<i", 0) + b"\x0c" + struct.pack("<f", e["sr"])
+                else:
+                    entry_buf += b"\x08" + struct.pack("<i", 0) + b"\x0d" + struct.pack("<d", e["sr"])
+            else:
+                entry_buf += struct.pack("<i", 0)
+        entry_buf += struct.pack("<iii", e["length"] // 1000, e["length"], e["preview"])
+        # Timing points
+        tps = e["tps"]
+        entry_buf += struct.pack("<i", len(tps))
+        for beat_len, offset, uninh in tps:
+            entry_buf += struct.pack("<dd?", beat_len, offset, uninh)
+        entry_buf += struct.pack("<iii", e["bm_id"], e["set_id"], 0)
+        entry_buf += b"\x09\x09\x09\x09"  # grades
+        entry_buf += struct.pack("<h", 0)
+        entry_buf += struct.pack("<f", 0.7)
+        entry_buf += struct.pack("<B", 0)  # mode std
+        entry_buf += _write_osu_str(e.get("source", ""))
+        entry_buf += _write_osu_str(e.get("tags", ""))
+        entry_buf += struct.pack("<h", 0)
+        entry_buf += _write_osu_str("")  # title font
+        entry_buf += b"\x00"  # unplayed
+        entry_buf += struct.pack("<q", 0)
+        entry_buf += b"\x00"  # is_osz2
+        entry_buf += _write_osu_str(e["folder"])
+        entry_buf += struct.pack("<q", 0)
+        entry_buf += b"\x00\x00\x00\x00\x00"  # 5 bools
+        entry_buf += struct.pack("<i", 0)
+        entry_buf += struct.pack("<B", 0)
+
+        if version < 20191106:
+            buf += struct.pack("<i", len(entry_buf))
+        buf += entry_buf
+    return bytes(buf)
+
+
+def _build_synthetic_collection_db(cols: list[tuple[str, list[str]]]) -> bytes:
+    buf = bytearray()
+    buf += struct.pack("<ii", 20250107, len(cols))
+    for name, hashes in cols:
+        buf += _write_osu_str(name)
+        buf += struct.pack("<i", len(hashes))
+        for h in hashes:
+            buf += _write_osu_str(h)
+    return bytes(buf)
+
+
+def _make_artwork(path: str, colors: tuple[tuple[int, int, int], tuple[int, int, int]], accent: tuple[int, int, int]) -> None:
+    w, h = 1280, 720
+    img = Image.new("RGB", (w, h))
+    draw = ImageDraw.Draw(img)
+    c1, c2 = colors
+    for y in range(h):
+        t = y / (h - 1)
+        r = int(c1[0] * (1 - t) + c2[0] * t)
+        g = int(c1[1] * (1 - t) + c2[1] * t)
+        b = int(c1[2] * (1 - t) + c2[2] * t)
+        draw.line([(0, y), (w, y)], fill=(r, g, b))
+    # Stylized glowing moon/horizon + osu! geometric rings
+    draw.ellipse((780, 90, 1140, 450), fill=accent)
+    draw.ellipse((720, 30, 1200, 510), outline=(255, 255, 255), width=6)
+    draw.polygon([(0, 560), (340, 380), (680, 520), (960, 410), (1280, 530), (1280, 720), (0, 720)], fill=(18, 14, 32))
+    draw.ellipse((150, 140, 350, 340), outline=accent, width=10)
+    draw.ellipse((190, 180, 310, 300), outline=(255, 255, 255), width=5)
+    img.save(path, format="JPEG", quality=92)
+
+
+def _make_audio(path: str, fmt: str, freq: int = 440, duration_s: int = 4) -> None:
+    ff = imageio_ffmpeg.get_ffmpeg_exe()
+    codec = "libmp3lame" if fmt == "mp3" else "libvorbis"
+    tmp_with_ext = path + f".{fmt}"
+    subprocess.run(
+        [ff, "-y", "-f", "lavfi", "-i", f"sine=frequency={freq}:duration={duration_s}", "-c:a", codec, tmp_with_ext],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    os.replace(tmp_with_ext, path)
+
+
+def test_osu_parser_and_bpm_tracker(tmp_dir: str) -> None:
+    osu_content = """osu file format v14
+
+[General]
+AudioFilename: song.mp3
+PreviewTime: 1500
+Mode: 0
+
+[Metadata]
+Title: Senbonzakura
+TitleUnicode: 千本桜
+Artist: KurousaP feat. Hatsune Miku
+ArtistUnicode: 黒うさP feat. 初音ミク
+Creator: Sotarks
+Version: Extra
+Source: VOCALOID
+Tags: vocaloid miku sakura japanese
+BeatmapID: 123456
+BeatmapSetID: 654321
+
+[Events]
+//Background and Video events
+0,0,"sakura, night bg.jpg",0,0
+0,0,"sakura_alt.png",0,0
+//Break Periods
+
+[TimingPoints]
+500,400,4,1,0,100,1,0
+1000,-50,4,1,0,100,0,0
+2000,300,3,1,0,100,1,0
+3500,250,4,1,0,100,1,0
+"""
+    p = os.path.join(tmp_dir, "test.osu")
+    with open(p, "w", encoding="utf-8-sig") as f:
+        f.write(osu_content)
+
+    parsed = parse_osu_file(p)
+    assert parsed.title_unicode == "千本桜", parsed.title_unicode
+    assert parsed.artist_unicode == "黒うさP feat. 初音ミク", parsed.artist_unicode
+    assert parsed.background_filename == "sakura, night bg.jpg", parsed.background_filename
+    assert parsed.background_filenames == ["sakura, night bg.jpg", "sakura_alt.png"], parsed.background_filenames
+    assert parse_osu_backgrounds(p) == ["sakura, night bg.jpg", "sakura_alt.png"]
+    assert len(parsed.timing_points) == 3, f"Expected 3 uninherited TPs, got {len(parsed.timing_points)}"
+    assert abs(parsed.timing_points[0].bpm - 150.0) < 0.01
+    assert abs(parsed.timing_points[1].bpm - 200.0) < 0.01
+    assert parsed.timing_points[1].meter == 3
+    assert abs(parsed.timing_points[2].bpm - 240.0) < 0.01
+
+    tracker = BpmTracker()
+    tracker.set_timing_points(parsed.timing_points)
+    # Before first TP -> uses first TP (150 BPM)
+    s0 = tracker.sample(100.0, 1.0)
+    assert s0.has_bpm and abs(s0.effective_bpm - 150.0) < 0.01
+    # At 2100ms -> 200 BPM, 3/4 meter, segment 2/3
+    s1 = tracker.sample(2100.0, 1.0)
+    assert abs(s1.effective_bpm - 200.0) < 0.01 and s1.meter == 3 and s1.segment_index == 2 and s1.segment_count == 3
+    # At 3600ms with DT 1.5x -> 240 * 1.5 = 360 BPM
+    s2 = tracker.sample(3600.0, 1.5)
+    assert abs(s2.effective_bpm - 360.0) < 0.01 and s2.is_variable
+    assert format_bpm(s2.effective_bpm) == "360"
+    print("[PASS] .osu parser & BpmTracker tests")
+
+
+def test_stable_db_both_versions_and_collections(tmp_dir: str) -> str:
+    stable_root = os.path.join(tmp_dir, "osu_stable")
+    songs_dir = os.path.join(stable_root, "Songs")
+    folder1 = os.path.join(songs_dir, "1001 Camellia - Ghost")
+    folder2 = os.path.join(songs_dir, "1002 Jay Chou - Qilixiang")
+    os.makedirs(folder1, exist_ok=True)
+    os.makedirs(folder2, exist_ok=True)
+
+    _make_artwork(os.path.join(folder1, "ghost_bg.jpg"), ((28, 12, 58), (110, 22, 85)), (255, 102, 171))
+    _make_artwork(os.path.join(folder1, "ghost_alt_bg.jpg"), ((8, 22, 52), (24, 96, 175)), (77, 163, 255))
+    shutil.copyfile(os.path.join(folder1, "ghost_bg.jpg"), os.path.join(folder1, "ghost_bg_dup.jpg"))
+    _make_artwork(os.path.join(folder2, "summer_bg.jpg"), ((14, 48, 82), (42, 118, 145)), (255, 200, 90))
+    _make_audio(os.path.join(folder1, "audio.mp3"), "mp3", freq=440, duration_s=4)
+    _make_audio(os.path.join(folder2, "audio.ogg"), "ogg", freq=523, duration_s=4)
+
+    osu1 = os.path.join(folder1, "Camellia - Ghost [Another].osu")
+    with open(osu1, "w", encoding="utf-8") as f:
+        f.write("""osu file format v14
+[General]
+AudioFilename: audio.mp3
+PreviewTime: 1200
+[Metadata]
+Title: GHOST
+TitleUnicode: ゴースト (幽霊)
+Artist: Camellia
+ArtistUnicode: かめりあ
+Creator: Nathan
+Version: Another
+Source: Beat Saber OST
+Tags: speedcore camellia
+[Events]
+0,0,"ghost_bg.jpg",0,0
+[TimingPoints]
+0,352.941176,4,1,0,100,1,0
+1500,272.727272,4,1,0,100,1,0
+2800,300,3,1,0,100,1,0
+""")
+
+    osu1_alt = os.path.join(folder1, "Camellia - Ghost [Collab Hard].osu")
+    with open(osu1_alt, "w", encoding="utf-8") as f:
+        f.write("""osu file format v14
+[General]
+AudioFilename: audio.mp3
+PreviewTime: 1200
+[Metadata]
+Title: GHOST
+TitleUnicode: ゴースト (幽霊)
+Artist: Camellia
+ArtistUnicode: かめりあ
+Creator: Nathan
+Version: Collab Hard
+Source: Beat Saber OST
+Tags: speedcore camellia
+[Events]
+0,0,"ghost_alt_bg.jpg",0,0
+[TimingPoints]
+0,352.941176,4,1,0,100,1,0
+""")
+
+    osu1_dup = os.path.join(folder1, "Camellia - Ghost [Normal].osu")
+    with open(osu1_dup, "w", encoding="utf-8") as f:
+        f.write("""osu file format v14
+[General]
+AudioFilename: audio.mp3
+PreviewTime: 1200
+[Metadata]
+Title: GHOST
+TitleUnicode: ゴースト (幽霊)
+Artist: Camellia
+ArtistUnicode: かめりあ
+Creator: Nathan
+Version: Normal
+Source: Beat Saber OST
+Tags: speedcore camellia
+[Events]
+0,0,"ghost_bg_dup.jpg",0,0
+[TimingPoints]
+0,352.941176,4,1,0,100,1,0
+""")
+
+    osu2 = os.path.join(folder2, "Jay Chou - Qilixiang [Hard].osu")
+    with open(osu2, "w", encoding="utf-8") as f:
+        f.write("""osu file format v14
+[General]
+AudioFilename: audio.ogg
+PreviewTime: 1000
+[Metadata]
+Title: Qilixiang
+TitleUnicode: 七里香
+Artist: Jay Chou
+ArtistUnicode: 周杰倫
+Creator: TaiwanMapper
+Version: Hard
+Source: 七里香專輯
+Tags: mandopop chinese
+[Events]
+0,0,"summer_bg.jpg",0,0
+[TimingPoints]
+0,428.571428,4,1,0,100,1,0
+""")
+
+    entries = [
+        {
+            "artist": "Camellia",
+            "artist_unicode": "かめりあ",
+            "title": "GHOST",
+            "title_unicode": "ゴースト (幽霊)",
+            "creator": "Nathan",
+            "difficulty": "Another",
+            "audio": "audio.mp3",
+            "md5": "11111111111111111111111111111111",
+            "osu_file": "Camellia - Ghost [Another].osu",
+            "sr": 6.45,
+            "length": 4000,
+            "preview": 1200,
+            "tps": [(352.941176, 0.0, True), (272.727272, 1500.0, True), (300.0, 2800.0, True)],
+            "bm_id": 2001,
+            "set_id": 1001,
+            "source": "Beat Saber OST",
+            "tags": "speedcore camellia",
+            "folder": "1001 Camellia - Ghost",
+        },
+        {
+            "artist": "Camellia",
+            "artist_unicode": "かめりあ",
+            "title": "GHOST",
+            "title_unicode": "ゴースト (幽霊)",
+            "creator": "Nathan",
+            "difficulty": "Collab Hard",
+            "audio": "audio.mp3",
+            "md5": "11111111111111111111111111111112",
+            "osu_file": "Camellia - Ghost [Collab Hard].osu",
+            "sr": 4.80,
+            "length": 4000,
+            "preview": 1200,
+            "tps": [(352.941176, 0.0, True)],
+            "bm_id": 2003,
+            "set_id": 1001,
+            "source": "Beat Saber OST",
+            "tags": "speedcore camellia",
+            "folder": "1001 Camellia - Ghost",
+        },
+        {
+            "artist": "Camellia",
+            "artist_unicode": "かめりあ",
+            "title": "GHOST",
+            "title_unicode": "ゴースト (幽霊)",
+            "creator": "Nathan",
+            "difficulty": "Normal",
+            "audio": "audio.mp3",
+            "md5": "11111111111111111111111111111113",
+            "osu_file": "Camellia - Ghost [Normal].osu",
+            "sr": 3.10,
+            "length": 4000,
+            "preview": 1200,
+            "tps": [(352.941176, 0.0, True)],
+            "bm_id": 2004,
+            "set_id": 1001,
+            "source": "Beat Saber OST",
+            "tags": "speedcore camellia",
+            "folder": "1001 Camellia - Ghost",
+        },
+        {
+            "artist": "Jay Chou",
+            "artist_unicode": "周杰倫",
+            "title": "Qilixiang",
+            "title_unicode": "七里香",
+            "creator": "TaiwanMapper",
+            "difficulty": "Hard",
+            "audio": "audio.ogg",
+            "md5": "22222222222222222222222222222222",
+            "osu_file": "Jay Chou - Qilixiang [Hard].osu",
+            "sr": 4.20,
+            "length": 4000,
+            "preview": 1000,
+            "tps": [(428.571428, 0.0, True)],
+            "bm_id": 2002,
+            "set_id": 1002,
+            "source": "七里香專輯",
+            "tags": "mandopop chinese",
+            "folder": "1002 Jay Chou - Qilixiang",
+        },
+    ]
+
+    # Verify BOTH pre-20250107 (double) AND 20250107 (float) osu!.db parsing!
+    for ver in (20240123, 20250107):
+        db_path = os.path.join(stable_root, "osu!.db")
+        with open(db_path, "wb") as f:
+            f.write(_build_synthetic_osu_db(ver, entries))
+        songs = parse_osu_db(db_path, songs_dir)
+        assert len(songs) == 2, f"ver {ver}: expected 2 songs, got {len(songs)}"
+        titles = {s.display_title for s in songs}
+        assert "ゴースト (幽霊)" in titles and "七里香" in titles, titles
+
+    # Write collection.db
+    col_path = os.path.join(stable_root, "collection.db")
+    with open(col_path, "wb") as f:
+        f.write(_build_synthetic_collection_db([("我的最愛", ["11111111111111111111111111111111"])]))
+    cols = parse_collection_db(col_path)
+    assert len(cols) == 1 and cols[0].name == "我的最愛"
+
+    # Also verify direct Songs/ folder scanner
+    scanned = scan_songs_folder(songs_dir)
+    assert len(scanned) == 2
+
+    print("[PASS] osu!.db (pre/post 20250107), collection.db & Songs scanner tests")
+    return stable_root
+
+
+def test_lazer_end_to_end(tmp_dir: str) -> str:
+    lazer_dir = os.path.join(tmp_dir, "osu_lazer")
+    files_dir = os.path.join(lazer_dir, "files")
+    os.makedirs(files_dir, exist_ok=True)
+
+    # Reuse test_lazer_client.realm built earlier or build fresh if missing
+    realm_dst = os.path.join(lazer_dir, "client.realm")
+    prev_realm = os.path.join(tempfile.gettempdir(), "test_lazer_client.realm")
+    assert os.path.isfile(prev_realm), f"Missing {prev_realm}"
+    shutil.copyfile(prev_realm, realm_dst)
+
+    # Place real extensionless hashed files matching hashes inside test_lazer_client.realm
+    h_audio = "aa11223344556677889900aabbccddeeff0011223344556677889900aabbccdd"
+    h_bg = "bb11223344556677889900aabbccddeeff0011223344556677889900aabbccdd"
+    h_osu = "cc11223344556677889900aabbccddeeff0011223344556677889900aabbccdd"
+
+    def place(h: str) -> str:
+        d = os.path.join(files_dir, h[0], h[:2])
+        os.makedirs(d, exist_ok=True)
+        return os.path.join(d, h)
+
+    _make_audio(place(h_audio), "ogg", freq=659, duration_s=4)
+    _make_artwork(place(h_bg), ((18, 20, 62), (75, 24, 98)), (56, 217, 245))
+    with open(place(h_osu), "w", encoding="utf-8") as f:
+        f.write("""osu file format v14
+[General]
+AudioFilename: audio.ogg
+PreviewTime: 1000
+[Metadata]
+Title: Yoru ni Kakeru
+TitleUnicode: 夜に駆ける
+Artist: YOASOBI
+ArtistUnicode: YOASOBI
+Creator: Monstrata
+Version: Expert
+Source: タナトスの誘惑
+[Events]
+0,0,"bg.jpg",0,0
+[TimingPoints]
+0,461.538461,4,1,0,100,1,0
+1800,375.0,4,1,0,100,1,0
+""")
+
+    songs, cols, warns = load_lazer_library(lazer_dir)
+    assert not warns, f"Unexpected lazer warnings: {warns}"
+    assert len(songs) == 1, f"Expected 1 lazer song, got {len(songs)}"
+    assert songs[0].display_title == "夜に駆ける", songs[0].display_title
+    assert len(cols) == 1 and cols[0].name == "最愛 J-POP"
+
+    enrich_difficulty(songs[0])
+    assert len(songs[0].active_timing_points) == 2
+    assert abs(songs[0].active_timing_points[0].bpm - 130.0) < 0.05
+    assert abs(songs[0].active_timing_points[1].bpm - 160.0) < 0.05
+    assert os.path.isfile(songs[0].active_background_path)
+    print("[PASS] osu!lazer Realm + extensionless hashed files end-to-end test")
+    return lazer_dir
+
+
+def test_gui_and_capture_screenshots(stable_root: str, lazer_dir: str, out_dir: str) -> None:
+    app = QApplication.instance() or QApplication([])
+    cfg = AppConfig(
+        stable_path=stable_root,
+        lazer_path=lazer_dir,
+        enable_stable=True,
+        enable_lazer=True,
+        show_romanized_sub=False,
+        language="zh_TW",
+        bg_blur_strength=0,
+        bg_dim_percent=28,
+    )
+    scan_res = scan_library(cfg)
+    assert scan_res.stable_count == 2 and scan_res.lazer_count == 1
+    assert len(scan_res.songs) == 3
+
+    win = OsuMusicPlayerWindow(cfg=cfg, auto_scan=False)
+    win.show()
+    win.load_scan_result(scan_res)
+
+    ghost = next(s for s in scan_res.songs if "ゴースト" in s.display_title)
+    qilixiang = next(s for s in scan_res.songs if "七里香" in s.display_title)
+
+    # Verify difficulty dropdown has been completely removed
+    assert not hasattr(win, "combo_diff"), "Difficulty selector combo_diff should be deleted!"
+
+    win.play_song(ghost, autoplay=True)
+
+    # Verify multi-BG discovery (3 diffs with 2 unique BGs + 1 byte-identical dup -> 2 unique BGs)
+    assert len(ghost.background_paths) == 2, f"Expected 2 unique BGs, got {ghost.background_paths}"
+    assert win.btn_switch_bg.isVisible(), "Switch BG button should be visible for 2+ BG beatmap!"
+    assert win.btn_switch_bg.text() == "切換背景 1/2", win.btn_switch_bg.text()
+    first_bg = win._bg_root._current_path
+    assert first_bg.endswith("ghost_bg.jpg"), first_bg
+
+    os.makedirs(out_dir, exist_ok=True)
+    shot_zh_full = os.path.join(out_dir, "v2_zh_fullbleed.png")
+    shot_en_bg2 = os.path.join(out_dir, "v2_en_bg2.png")
+    shot_ja_nc = os.path.join(out_dir, "v2_ja_nightcore.png")
+    shot_en_mini = os.path.join(out_dir, "v2_en_mini.png")
+    shot_en_settings = os.path.join(out_dir, "v2_en_settings.png")
+    shot_about_main = os.path.join(out_dir, "v2_about_main.png")
+    shot_about_credits = os.path.join(out_dir, "v2_about_credits.png")
+    shot_about_license = os.path.join(out_dir, "v2_about_license.png")
+
+    def step1() -> None:
+        # Seek to 1600ms (220 BPM segment) and capture full-bleed zh_TW view with Switch BG 1/2
+        win._audio.seek(1600)
+        QTimer.singleShot(350, step2)
+
+    def step2() -> None:
+        snap = win._audio.tracker.sample(1600.0, win._audio.playback_rate)
+        assert abs(snap.effective_bpm - 220.0) < 0.5, f"Expected ~220 BPM, got {snap.effective_bpm}"
+        win.grab().save(shot_zh_full)
+
+        # Click Switch BG -> switches to 2nd BG, verify English label & wrap-around!
+        win.btn_switch_bg.click()
+        assert win.btn_switch_bg.text() == "切換背景 2/2", win.btn_switch_bg.text()
+        assert win._bg_root._current_path.endswith("ghost_alt_bg.jpg"), win._bg_root._current_path
+        win.set_language("en")
+        assert win.btn_switch_bg.text() == "Switch BG 2/2", win.btn_switch_bg.text()
+        QTimer.singleShot(400, step2b)
+
+    def step2b() -> None:
+        win.grab().save(shot_en_bg2)
+        # Verify wrap-around forward and backward
+        win.btn_switch_bg.click()
+        assert win.btn_switch_bg.text() == "Switch BG 1/2"
+        assert win._bg_root._current_path.endswith("ghost_bg.jpg")
+        win._switch_background(-1)
+        assert win.btn_switch_bg.text() == "Switch BG 2/2"
+        assert win._bg_root._current_path.endswith("ghost_alt_bg.jpg")
+
+        # Verify single-BG song hides the Switch BG button completely
+        win.play_song(qilixiang, autoplay=False)
+        assert len(qilixiang.background_paths) == 1, qilixiang.background_paths
+        assert not win.btn_switch_bg.isVisible(), "Switch BG button should be hidden for single-BG song!"
+        assert not win.btn_mini_bg.isVisible(), "Mini Switch BG button should be hidden for single-BG song!"
+
+        # Switch to Japanese UI + osu!lazer track + TRUE Nightcore (NC 1.5x) + Hide library for unobstructed BG
+        win.set_language("ja")
+        assert win.lbl_brand.text() == "osu! ミュージックプレイヤー"
+        yoru = next(s for s in scan_res.songs if s.source == "lazer")
+        win.play_song(yoru, autoplay=True)
+        win._set_speed_mode("nc")
+        win._toggle_library_drawer()
+        QTimer.singleShot(900, step3)
+
+    def step3() -> None:
+        # Verify real-time streaming Nightcore is active instantaneously!
+        assert win._audio.is_nightcore, "Nightcore mode should be enabled"
+        assert win._audio.is_streaming_nightcore, "Expected instant streaming Nightcore to be active!"
+        assert abs(win._audio.playback_rate - 1.5) < 0.01
+        assert win._audio._audio_output.isMuted(), "QMediaPlayer must stay hard-muted while Nightcore streams!"
+        win.grab().save(shot_ja_nc)
+
+        # Rapid speed-switching stress test: verify ZERO dual-backend overlap across 16 fast switches!
+        for mode in ("dt", "nc", "ht", "nc", "1.25x", "normal", "nc", "dt", "nc", "ht", "1.25x", "nc", "normal", "dt", "nc"):
+            win._set_speed_mode(mode)
+            app.processEvents()
+            if win._audio.is_streaming_nightcore:
+                assert win._audio._audio_output.isMuted(), f"Overlap hazard on {mode}: QAudioOutput not muted!"
+                assert win._audio._player.source().isEmpty(), f"Overlap hazard on {mode}: QMediaPlayer source not cleared!"
+            else:
+                assert not win._audio._nc_stream.is_playing, f"Overlap hazard on {mode}: NC stream still playing!"
+                assert win._audio._nc_stream._sink is None, f"Overlap hazard on {mode}: NC sink not closed!"
+
+        # Switch to English UI + multi-BG track in mini mode to verify mini Switch BG icon
+        win.set_language("en")
+        assert win.lbl_brand.text() == "osu! Music Player"
+        win.play_song(ghost, autoplay=True)
+        win.set_mini_mode(True)
+        assert win._mini_mode and win._mode_stack.currentIndex() == 1
+        assert win.btn_mini_bg.isVisible(), "Mini Switch BG icon should appear on multi-BG beatmap!"
+        QTimer.singleShot(400, step4)
+
+    def step4() -> None:
+        win.grab().save(shot_en_mini)
+        # Expand back and test automatic shrink via resize
+        win.set_mini_mode(False)
+        assert not win._mini_mode and win._mode_stack.currentIndex() == 0
+        win.resize(500, 220)
+        QTimer.singleShot(150, step5)
+
+    def step5() -> None:
+        assert win._mini_mode, "Shrinking window below threshold should auto-switch to minimalist player!"
+        win.set_mini_mode(False)
+        dlg = SettingsDialog(cfg, win)
+        dlg.show()
+        QTimer.singleShot(250, lambda: step6(dlg))
+
+    def step6(dlg: SettingsDialog) -> None:
+        assert "Appearance" in dlg.windowTitle()
+        dlg.grab().save(shot_en_settings)
+        dlg.close()
+
+        # Verify About dialog (About / Credits / License tabs + Fable225 + Alignment Lab logo)
+        about = AboutDialog("en", win)
+        assert about.tabs.count() == 3
+        assert "Fable225" in about.lbl_author_link.text()
+        assert 'href="https://github.com/Fable225"' in about.lbl_author_link.text()
+        assert ">https://github.com/Fable225<" not in about.lbl_author_link.text()
+        assert "Alignment Lab" in about.lbl_org_text.text()
+        assert about.lbl_org_logo.pixmap() is not None and not about.lbl_org_logo.pixmap().isNull()
+        about.show()
+        QTimer.singleShot(250, lambda: step7(about))
+
+    def step7(about: AboutDialog) -> None:
+        about.grab().save(shot_about_main)
+        about.tabs.setCurrentIndex(1)
+        app.processEvents()
+        about.grab().save(shot_about_credits)
+        about.tabs.setCurrentIndex(2)
+        app.processEvents()
+        about.grab().save(shot_about_license)
+        about.close()
+        win._audio.cleanup()
+        win.close()
+        app.quit()
+
+    QTimer.singleShot(500, step1)
+    app.exec()
+
+    for p in (
+        shot_zh_full,
+        shot_en_bg2,
+        shot_ja_nc,
+        shot_en_mini,
+        shot_en_settings,
+        shot_about_main,
+        shot_about_credits,
+        shot_about_license,
+    ):
+        assert os.path.isfile(p) and os.path.getsize(p) > 3000, f"Screenshot missing: {p}"
+    print("[PASS] Full-bleed UI, zh/en/ja i18n, real Nightcore WAV, & minimalist mini-player tests!")
+
+
+if __name__ == "__main__":
+    tmp = tempfile.mkdtemp(prefix="osu_player_test_")
+    os.environ["OSU_PLAYER_CONFIG_DIR"] = os.path.join(tmp, "cfg")
+    try:
+        test_osu_parser_and_bpm_tracker(tmp)
+        s_root = test_stable_db_both_versions_and_collections(tmp)
+        l_dir = test_lazer_end_to_end(tmp)
+        shot_dir = os.path.join(PROJECT_ROOT, "tests", "screenshots")
+        test_gui_and_capture_screenshots(s_root, l_dir, shot_dir)
+        print("ALL TESTS PASSED!")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
