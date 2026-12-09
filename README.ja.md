@@ -21,6 +21,14 @@
 
 ---
 
+## 🎬 実機デモ動画
+
+*1080p 60fps 英語版ライブデモ動画（使用楽曲：**ドレッドノート — paraoka feat. haru\*nya**、`DT 1.5x`・本物のピッチ上昇 `NC 1.5x` Nightcore 実再生を含む）。*
+
+https://github.com/user-attachments/assets/4338b357-c31d-4fc5-8bfe-3a0dec2df5d4
+
+---
+
 ## ✨ 主な機能
 
 - **`osu!stable` と `osu!lazer` の統合ライブラリ読み込み**

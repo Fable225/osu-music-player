@@ -21,6 +21,14 @@
 
 ---
 
+## 🎬 實機操作示範影片
+
+*1080p 60fps 英文實機示範，配樂使用 **ドレッドノート — paraoka feat. haru\*nya**（含即時 `DT 1.5x` 與真實升調 `NC 1.5x` Nightcore 音軌切換）。*
+
+https://github.com/user-attachments/assets/4338b357-c31d-4fc5-8bfe-3a0dec2df5d4
+
+---
+
 ## ✨ 主要功能
 
 - **同時連接本機 `osu!stable` 與 `osu!lazer` 曲庫**

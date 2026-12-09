@@ -21,6 +21,14 @@
 
 ---
 
+## 🎬 Showcase Video
+
+*1080p 60fps live operation demo featuring **ドレッドノート — paraoka feat. haru\*nya** (with live `DT 1.5x` & true raised-pitch `NC 1.5x` Nightcore audio).*
+
+https://github.com/user-attachments/assets/4338b357-c31d-4fc5-8bfe-3a0dec2df5d4
+
+---
+
 ## ✨ Features
 
 - **Unified `osu!stable` & `osu!lazer` Library Support**
