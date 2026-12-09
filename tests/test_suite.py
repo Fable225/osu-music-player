@@ -2,12 +2,16 @@
 from __future__ import annotations
 
 import hashlib
+import http.server
+import json
 import os
 import shutil
+import socketserver
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
 
 import imageio_ffmpeg
 from PIL import Image, ImageDraw, ImageFilter
@@ -32,6 +36,14 @@ from osu_player.osu_parser import parse_osu_backgrounds, parse_osu_file
 from osu_player.ui.about_dialog import AboutDialog
 from osu_player.ui.main_window import OsuMusicPlayerWindow
 from osu_player.ui.settings_dialog import SettingsDialog
+from osu_player.ui.update_dialog import UpdateDialog
+from osu_player.updater import (
+    GITHUB_LATEST_RELEASE_URL,
+    UpdateCheckResult,
+    check_for_updates,
+    is_newer_version,
+    sanitize_release_url,
+)
 
 
 def _write_uleb128(val: int) -> bytes:
@@ -557,6 +569,115 @@ def test_library_cache_and_incremental_refresh(stable_root: str, lazer_dir: str)
     print("[PASS] Smart library cache, incremental per-source refresh & corruption recovery tests")
 
 
+def test_updater_logic_and_http_mock() -> None:
+    # 1. SemVer comparison edge cases
+    assert is_newer_version("v1.2.0", "1.1.0")
+    assert is_newer_version("1.10.0", "1.2.9")
+    assert is_newer_version("2.0", "1.9.9")
+    assert is_newer_version("1.2.0", "1.2.0-beta.2")
+    assert is_newer_version("1.2.0-beta.10", "1.2.0-beta.2")
+    assert not is_newer_version("1.2.0", "1.2.0")
+    assert not is_newer_version("v1.2", "1.2.0")
+    assert not is_newer_version("1.1.9", "1.2.0")
+    assert not is_newer_version("1.2.0-rc.1", "1.2.0")
+    assert not is_newer_version("invalid", "1.2.0")
+
+    # 2. Release URL sanitization
+    assert sanitize_release_url("https://github.com/Fable225/osu-music-player/releases/tag/v1.3.0").endswith("v1.3.0")
+    assert sanitize_release_url("http://evil.example/payload.exe") == GITHUB_LATEST_RELEASE_URL
+    assert sanitize_release_url("javascript:alert(1)") == GITHUB_LATEST_RELEASE_URL
+
+    # 3. Local HTTP mock server testing 200 update, 200 up-to-date, 403 -> 302 redirect fallback, 404, and 500
+    state = {"mode": "update"}
+
+    class MockGitHubHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format, *args):  # noqa: A002
+            return
+
+        def do_HEAD(self):  # noqa: N802
+            if self.path == "/releases/latest":
+                self.send_response(302)
+                self.send_header(
+                    "Location",
+                    "https://github.com/Fable225/osu-music-player/releases/tag/v1.4.2",
+                )
+                self.end_headers()
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def do_GET(self):  # noqa: N802
+            mode = state["mode"]
+            if mode == "update":
+                payload = {
+                    "tag_name": "v1.3.0",
+                    "name": "osu! Music Player v1.3.0",
+                    "body": "### What's New\n- Automatic GitHub update checker\n- Faster library startup",
+                    "html_url": "https://github.com/Fable225/osu-music-player/releases/tag/v1.3.0",
+                    "published_at": "2026-12-10T08:00:00Z",
+                    "draft": False,
+                    "prerelease": False,
+                }
+                raw = json.dumps(payload).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+            elif mode == "rate_limit":
+                self.send_response(403)
+                self.end_headers()
+            elif mode == "not_found":
+                self.send_response(404)
+                self.end_headers()
+            else:
+                self.send_response(500)
+                self.end_headers()
+
+    class ReusableTCPServer(socketserver.TCPServer):
+        allow_reuse_address = True
+
+    with ReusableTCPServer(("127.0.0.1", 0), MockGitHubHandler) as httpd:
+        port = httpd.server_address[1]
+        t = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t.start()
+        try:
+            api_url = f"http://127.0.0.1:{port}/api/latest"
+            latest_url = f"http://127.0.0.1:{port}/releases/latest"
+
+            # Newer version available
+            state["mode"] = "update"
+            r_new = check_for_updates(current_version="1.2.0", api_url=api_url, latest_page_url=latest_url)
+            assert r_new.status == "update_available" and r_new.has_update, r_new
+            assert r_new.latest_version == "1.3.0"
+            assert r_new.published_at == "2026-12-10"
+            assert "Automatic GitHub update checker" in r_new.release_notes
+
+            # Already up to date
+            r_same = check_for_updates(current_version="1.3.0", api_url=api_url, latest_page_url=latest_url)
+            assert r_same.status == "up_to_date" and not r_same.has_update, r_same
+
+            # API 403 rate limit -> automatic 302 redirect fallback!
+            state["mode"] = "rate_limit"
+            r_fb = check_for_updates(current_version="1.2.0", api_url=api_url, latest_page_url=latest_url)
+            assert r_fb.status == "update_available" and r_fb.latest_version == "1.4.2", r_fb
+            assert r_fb.release_url.endswith("/releases/tag/v1.4.2")
+
+            # 404 (no releases yet) -> graceful up_to_date
+            state["mode"] = "not_found"
+            r_404 = check_for_updates(current_version="1.2.0", api_url=api_url, latest_page_url=latest_url)
+            assert r_404.status == "up_to_date", r_404
+
+            # 500 error -> graceful error without exception
+            state["mode"] = "error"
+            r_err = check_for_updates(current_version="1.2.0", api_url=api_url, latest_page_url="")
+            assert r_err.status == "error" and "500" in r_err.error_message, r_err
+        finally:
+            httpd.shutdown()
+
+    print("[PASS] GitHub update checker SemVer, sanitization, mock API & rate-limit fallback tests")
+
+
 def test_gui_and_capture_screenshots(stable_root: str, lazer_dir: str, out_dir: str) -> None:
     app = QApplication.instance() or QApplication([])
     cfg = AppConfig(
@@ -601,6 +722,8 @@ def test_gui_and_capture_screenshots(stable_root: str, lazer_dir: str, out_dir: 
     shot_about_main = os.path.join(out_dir, "v2_about_main.png")
     shot_about_credits = os.path.join(out_dir, "v2_about_credits.png")
     shot_about_license = os.path.join(out_dir, "v2_about_license.png")
+    shot_update_dlg = os.path.join(out_dir, "v2_update_dialog.png")
+    shot_header_update = os.path.join(out_dir, "v2_header_update_pill.png")
 
     def step1() -> None:
         # Seek to 1600ms (220 BPM segment) and capture full-bleed zh_TW view with Switch BG 1/2
@@ -690,11 +813,55 @@ def test_gui_and_capture_screenshots(stable_root: str, lazer_dir: str, out_dir: 
 
     def step6(dlg: SettingsDialog) -> None:
         assert "Appearance" in dlg.windowTitle()
+        assert dlg.chk_auto_update.isChecked()
         dlg.grab().save(shot_en_settings)
         dlg.close()
 
-        # Verify About dialog (About / Credits / License tabs + Fable225 + Alignment Lab logo)
-        about = AboutDialog("en", win)
+        # Verify Update badge in header + UpdateDialog (in Traditional Chinese)
+        win.set_language("zh_TW")
+        mock_update = UpdateCheckResult(
+            status="update_available",
+            current_version="1.2.0",
+            latest_version="1.3.0",
+            tag_name="v1.3.0",
+            release_name="osu! Music Player v1.3.0",
+            release_notes=(
+                "### 新功能\n"
+                "- **自動檢查 GitHub 更新**：啟動時靜默檢查，有新版本於頂部顯示提示\n"
+                "- **手動檢查按鈕**：「關於」視窗可隨時點擊檢查更新\n"
+                "- **智慧曲庫快取**：15,000+ 首曲庫冷啟後只需 `~0.5s` 秒開"
+            ),
+            release_url="https://github.com/Fable225/osu-music-player/releases/tag/v1.3.0",
+            published_at="2026-12-10",
+        )
+        win._apply_update_found(mock_update, prompt_user=False)
+        assert win.btn_update_badge.isVisible(), "Header update pill should become visible!"
+        assert win.btn_update_badge.text() == "↑ v1.3.0", win.btn_update_badge.text()
+        app.processEvents()
+        win.grab().save(shot_header_update)
+
+        up_dlg = UpdateDialog(mock_update, "zh_TW", win, open_browser=False)
+        up_dlg.show()
+        QTimer.singleShot(200, lambda: step6b(up_dlg, mock_update))
+
+    def step6b(up_dlg: UpdateDialog, mock_update: UpdateCheckResult) -> None:
+        up_dlg.grab().save(shot_update_dlg)
+        # Test Skip This Version flow
+        up_dlg.btn_skip.click()
+        assert up_dlg.action == "skip"
+        win._on_update_skipped(mock_update.latest_version)
+        assert not win.btn_update_badge.isVisible(), "Skipped version should hide update pill!"
+        # Skipped version should remain silent on subsequent auto-check
+        win._on_auto_update_finished(mock_update)
+        assert not win.btn_update_badge.isVisible()
+
+        # Verify About dialog (About / Credits / License tabs + Fable225 + Alignment Lab logo + manual update check)
+        about = AboutDialog(
+            "en",
+            win,
+            check_fn=lambda: UpdateCheckResult(status="up_to_date", current_version="1.2.0", latest_version="1.2.0"),
+            open_update_dialog=False,
+        )
         assert about.tabs.count() == 3
         assert "Fable225" in about.lbl_author_link.text()
         assert 'href="https://github.com/Fable225"' in about.lbl_author_link.text()
@@ -702,9 +869,11 @@ def test_gui_and_capture_screenshots(stable_root: str, lazer_dir: str, out_dir: 
         assert "Alignment Lab" in about.lbl_org_text.text()
         assert about.lbl_org_logo.pixmap() is not None and not about.lbl_org_logo.pixmap().isNull()
         about.show()
-        QTimer.singleShot(250, lambda: step7(about))
+        about.btn_check_update.click()
+        QTimer.singleShot(300, lambda: step7(about))
 
     def step7(about: AboutDialog) -> None:
+        assert "up to date" in about.lbl_update_status.text().lower(), about.lbl_update_status.text()
         about.grab().save(shot_about_main)
         about.tabs.setCurrentIndex(1)
         app.processEvents()
@@ -729,6 +898,8 @@ def test_gui_and_capture_screenshots(stable_root: str, lazer_dir: str, out_dir: 
         shot_about_main,
         shot_about_credits,
         shot_about_license,
+        shot_update_dlg,
+        shot_header_update,
     ):
         assert os.path.isfile(p) and os.path.getsize(p) > 3000, f"Screenshot missing: {p}"
     print("[PASS] Full-bleed UI, zh/en/ja i18n, real Nightcore WAV, & minimalist mini-player tests!")
@@ -742,6 +913,7 @@ if __name__ == "__main__":
         s_root = test_stable_db_both_versions_and_collections(tmp)
         l_dir = test_lazer_end_to_end(tmp)
         test_library_cache_and_incremental_refresh(s_root, l_dir)
+        test_updater_logic_and_http_mock()
         shot_dir = os.path.join(PROJECT_ROOT, "tests", "screenshots")
         test_gui_and_capture_screenshots(s_root, l_dir, shot_dir)
         print("ALL TESTS PASSED!")

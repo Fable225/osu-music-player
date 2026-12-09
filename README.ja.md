@@ -6,7 +6,7 @@
 
 **ローカルの `osu!stable`・`osu!lazer` ライブラリに直接接続する、ブルー＆ブラック基調のミニマルな Windows デスクトップ音楽プレイヤー。**
 
-[![Release](https://img.shields.io/badge/Release-v1.1.0-2f8cff?style=flat-square)](https://github.com/Fable225/osu-music-player/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v1.2.0-2f8cff?style=flat-square)](https://github.com/Fable225/osu-music-player/releases/latest)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20x64-0d111a?style=flat-square)](https://github.com/Fable225/osu-music-player/releases/latest)
 [![osu! Support](https://img.shields.io/badge/osu!-stable%20%26%20lazer-2f8cff?style=flat-square)](#-主な機能)
 [![License](https://img.shields.io/badge/License-MIT-0d111a?style=flat-square)](LICENSE)
@@ -49,6 +49,8 @@ https://github.com/user-attachments/assets/4338b357-c31d-4fc5-8bfe-3a0dec2df5d4
   - 右上のミニアイコン、`Ctrl+M`、またはウィンドウを小さくリサイズするだけでコンパクトなミニプレイヤーへ自動変形。**常に最前面に表示（Pin）**・リアルタイム BPM ピル・再生操作を備えています。
 - **3 言語 UI 即時切替**
   - **日本語 / English / 繁體中文** を再起動なしで瞬時に切り替え可能。
+- **GitHub 自動アップデート確認（`v1.2.0`）**
+  - 起動時にバックグラウンドで GitHub Releases の最新版を自動チェック（設定から ON/OFF 可能）。新バージョンがある場合はヘッダーの `↑ vX.Y.Z` バッジと Markdown 更新履歴付きダイアログでお知らせし、「GitHub で更新」「このバージョンをスキップ」「あとで」を選択できます。「情報（About）」画面からの手動確認にも対応。
 
 ---
 
@@ -72,8 +74,8 @@ https://github.com/user-attachments/assets/4338b357-c31d-4fc5-8bfe-3a0dec2df5d4
 
 | エディション | ファイル名 | 特徴 |
 | --- | --- | --- |
-| **高速フォルダ版（推奨）** | `OsuMusicPlayer-v1.1.0-win64-FastPortable.zip` | **即座に起動（1 秒未満＋キャッシュ高速読込）**。任意のフォルダに展開して `OsuMusicPlayer.exe` を実行してください。 |
-| **単一ファイル版** | `OsuMusicPlayer-v1.1.0-win64-SingleFile.exe` | 持ち運びやすい単一 `.exe`（展開後のライブラリ読込は同じく約 0.5 秒キャッシュ対応）。 |
+| **高速フォルダ版（推奨）** | `OsuMusicPlayer-v1.2.0-win64-FastPortable.zip` | **即座に起動（1 秒未満＋キャッシュ高速読込）**。任意のフォルダに展開して `OsuMusicPlayer.exe` を実行してください。 |
+| **単一ファイル版** | `OsuMusicPlayer-v1.2.0-win64-SingleFile.exe` | 持ち運びやすい単一 `.exe`（展開後のライブラリ読込は同じく約 0.5 秒キャッシュ対応）。 |
 
 > **補足**：どちらのバージョンにも Qt・FFmpeg・`osu!lazer` Realm リーダーが同梱されています。
 

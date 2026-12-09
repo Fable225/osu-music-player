@@ -249,6 +249,10 @@ class SettingsDialog(QDialog):
         dim_row.addWidget(self.lbl_dim_val)
         d_lay.addLayout(dim_row)
 
+        self.chk_auto_update = QCheckBox()
+        self.chk_auto_update.setChecked(cfg.auto_check_updates)
+        d_lay.addWidget(self.chk_auto_update)
+
         layout.addWidget(disp_card)
 
         # Footer buttons
@@ -296,6 +300,7 @@ class SettingsDialog(QDialog):
         self.chk_romanized.setText(tr(L, "settings_romanized"))
         self.lbl_blur.setText(tr(L, "settings_blur_label"))
         self.lbl_dim.setText(tr(L, "settings_dim_label"))
+        self.chk_auto_update.setText(tr(L, "settings_auto_update"))
         self.btn_cancel.setText(tr(L, "settings_cancel"))
         self.btn_save.setText(tr(L, "settings_save"))
         self._refresh_status()
@@ -366,4 +371,5 @@ class SettingsDialog(QDialog):
         self._cfg.show_romanized_sub = self.chk_romanized.isChecked()
         self._cfg.bg_blur_strength = self.slider_blur.value()
         self._cfg.bg_dim_percent = self.slider_dim.value()
+        self._cfg.auto_check_updates = self.chk_auto_update.isChecked()
         self.accept()

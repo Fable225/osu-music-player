@@ -6,7 +6,7 @@
 
 **A minimalist Windows desktop music player connecting directly to your local `osu!stable` and `osu!lazer` libraries.**
 
-[![Release](https://img.shields.io/badge/Release-v1.1.0-2f8cff?style=flat-square)](https://github.com/Fable225/osu-music-player/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v1.2.0-2f8cff?style=flat-square)](https://github.com/Fable225/osu-music-player/releases/latest)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20x64-0d111a?style=flat-square)](https://github.com/Fable225/osu-music-player/releases/latest)
 [![osu! Support](https://img.shields.io/badge/osu!-stable%20%26%20lazer-2f8cff?style=flat-square)](#-features)
 [![License](https://img.shields.io/badge/License-MIT-0d111a?style=flat-square)](LICENSE)
@@ -49,6 +49,8 @@ https://github.com/user-attachments/assets/4338b357-c31d-4fc5-8bfe-3a0dec2df5d4
   - Switch via the top-right Mini icon, `Ctrl+M`, or simply resize the window smaller to auto-morph into a compact floating player with an **Always-on-Top Pin** toggle, live BPM pill, and playback controls.
 - **Instant Trilingual Interface**
   - Switch between **English**, **繁體中文**, and **日本語** on the fly without restarting.
+- **Built-in GitHub Update Checker (`v1.2.0`)**
+  - Silently checks GitHub Releases in the background on startup (toggleable in Settings) and displays a header update badge + Markdown release-notes prompt with **Update on GitHub**, **Skip This Version**, and **Later** options. Also supports manual checks anytime from the **About** dialog.
 
 ---
 
@@ -72,8 +74,8 @@ Download the latest Windows x64 build from [**GitHub Releases**](https://github.
 
 | Edition | File | Best For |
 | --- | --- | --- |
-| **Fast Portable Folder Edition (Recommended)** | `OsuMusicPlayer-v1.1.0-win64-FastPortable.zip` | **Instant launch** (< 1s startup + cached library). Unzip anywhere and run `OsuMusicPlayer.exe`. |
-| **Single-File Edition** | `OsuMusicPlayer-v1.1.0-win64-SingleFile.exe` | One self-contained `.exe` with startup splash screen (uses the same instant library cache once unpacked). |
+| **Fast Portable Folder Edition (Recommended)** | `OsuMusicPlayer-v1.2.0-win64-FastPortable.zip` | **Instant launch** (< 1s startup + cached library). Unzip anywhere and run `OsuMusicPlayer.exe`. |
+| **Single-File Edition** | `OsuMusicPlayer-v1.2.0-win64-SingleFile.exe` | One self-contained `.exe` with startup splash screen (uses the same instant library cache once unpacked). |
 
 > **Note**: Both editions include all required Qt, FFmpeg, and osu!lazer Realm reader components out of the box.
 

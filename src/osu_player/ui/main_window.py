@@ -7,7 +7,7 @@ import subprocess
 import sys
 from typing import List, Optional, Tuple
 
-from PySide6.QtCore import QEvent, QModelIndex, QObject, QPoint, QRect, Qt, QThread, Signal
+from PySide6.QtCore import QEvent, QModelIndex, QObject, QPoint, QRect, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QColor, QKeySequence, QMouseEvent, QPixmap, QResizeEvent, QShortcut
 from PySide6.QtWidgets import (
     QComboBox,
@@ -25,14 +25,17 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .. import __version__
 from ..audio_engine import AudioEngine
 from ..bpm_tracker import BpmSnapshot
 from ..detector import AppConfig, load_config, save_config
 from ..i18n import SUPPORTED_LANGUAGES, normalize_lang, tr
 from ..library import enrich_difficulty, scan_library
 from ..models import LibraryCollection, LibraryScanResult, SongItem
+from ..updater import UpdateCheckResult
 from .about_dialog import AboutDialog
 from .settings_dialog import SettingsDialog
+from .update_dialog import UpdateCheckRunner, UpdateDialog
 from .widgets import (
     BpmSeekBarWidget,
     FullBleedBackgroundWidget,
@@ -122,7 +125,12 @@ def _apply_text_shadow(widget: QWidget, blur: float = 16.0, alpha: int = 210) ->
 class OsuMusicPlayerWindow(QMainWindow):
     """Beautified full-bleed osu! Music Player with trilingual UI, Nightcore, and minimalist mini-player."""
 
-    def __init__(self, cfg: Optional[AppConfig] = None, auto_scan: bool = True) -> None:
+    def __init__(
+        self,
+        cfg: Optional[AppConfig] = None,
+        auto_scan: bool = True,
+        check_updates: Optional[bool] = None,
+    ) -> None:
         super().__init__()
         self._cfg = cfg if cfg is not None else load_config()
         self._cfg.language = normalize_lang(self._cfg.language)
@@ -141,6 +149,9 @@ class OsuMusicPlayerWindow(QMainWindow):
         self._source_filter: str = "all"
         self._scan_thread: Optional[QThread] = None
         self._scan_worker: Optional[_LibraryScanWorker] = None
+        self._update_result: Optional[UpdateCheckResult] = None
+        self._update_runner = UpdateCheckRunner(self)
+        self._update_runner.finished.connect(self._on_auto_update_finished)
         self._fallback_drag_offset: Optional[QPoint] = None
 
         # Frameless native window so crisp song background covers 100% of the entire .exe!
@@ -171,6 +182,10 @@ class OsuMusicPlayerWindow(QMainWindow):
 
         if auto_scan:
             self.start_library_scan()
+
+        should_check_updates = auto_scan if check_updates is None else bool(check_updates)
+        if should_check_updates and self._cfg.auto_check_updates:
+            QTimer.singleShot(1800, self.start_update_check)
 
     # --- UI Construction ---
     def _build_ui(self) -> None:
@@ -269,6 +284,13 @@ class OsuMusicPlayerWindow(QMainWindow):
         self.btn_rescan.setObjectName("topBtn")
         self.btn_rescan.clicked.connect(lambda: self.start_library_scan(force_full=True))
         h_lay.addWidget(self.btn_rescan)
+
+        self.btn_update_badge = QPushButton()
+        self.btn_update_badge.setObjectName("updatePill")
+        self.btn_update_badge.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_update_badge.setVisible(False)
+        self.btn_update_badge.clicked.connect(lambda: self.open_update_dialog())
+        h_lay.addWidget(self.btn_update_badge)
 
         self.btn_about = QPushButton()
         self.btn_about.setObjectName("topBtn")
@@ -726,6 +748,20 @@ class OsuMusicPlayerWindow(QMainWindow):
             QPushButton#topBtnAccent:hover {
                 background-color: #4da3ff;
             }
+            QPushButton#updatePill {
+                background-color: rgba(47, 140, 255, 36);
+                border: 1px solid #2f8cff;
+                border-radius: 8px;
+                padding: 5px 10px;
+                color: #8cc4ff;
+                font-size: 11.5px;
+                font-weight: 700;
+            }
+            QPushButton#updatePill:hover {
+                background-color: #2f8cff;
+                border-color: #4da3ff;
+                color: #ffffff;
+            }
             QLineEdit#searchBox {
                 background-color: rgba(6, 8, 12, 190);
                 border: 1px solid rgba(255, 255, 255, 26);
@@ -1154,6 +1190,7 @@ class OsuMusicPlayerWindow(QMainWindow):
         # Update status pill, counts, HUD, and now-playing metadata
         self.bpm_hud.set_language(L)
         self._refresh_connection_pill()
+        self._refresh_update_badge()
         self._update_count_label()
         if self._current_song is not None:
             self._refresh_now_playing_ui()
@@ -1700,9 +1737,57 @@ class OsuMusicPlayerWindow(QMainWindow):
             msg = tr(L, "err_audio_play", err=err_detail)
         self.lbl_meta_details.setText(f"⚠ {msg}")
 
+    # --- Update Checker ---
+    def start_update_check(self, check_fn=None) -> None:
+        self._update_runner.start(current_version=__version__, check_fn=check_fn)
+
+    def _on_auto_update_finished(self, res: UpdateCheckResult) -> None:
+        if not res.has_update:
+            return
+        if self._cfg.skipped_update_version and res.latest_version == self._cfg.skipped_update_version:
+            return
+        self._apply_update_found(res, prompt_user=True)
+
+    def _apply_update_found(self, res: UpdateCheckResult, prompt_user: bool = False) -> None:
+        if not res.has_update:
+            return
+        self._update_result = res
+        self._refresh_update_badge()
+        if prompt_user and self.isVisible() and not self.isMinimized() and not self._mini_mode:
+            self.open_update_dialog()
+
+    def _refresh_update_badge(self) -> None:
+        res = self._update_result
+        if res is None or not res.has_update:
+            self.btn_update_badge.setVisible(False)
+            return
+        if self._cfg.skipped_update_version and res.latest_version == self._cfg.skipped_update_version:
+            self.btn_update_badge.setVisible(False)
+            return
+        L = self._cfg.language
+        self.btn_update_badge.setText(tr(L, "btn_update_pill", ver=res.latest_version))
+        self.btn_update_badge.setToolTip(tr(L, "tooltip_update_pill", ver=res.latest_version))
+        self.btn_update_badge.setVisible(True)
+
+    def _on_update_skipped(self, version: str) -> None:
+        if version:
+            self._cfg.skipped_update_version = version
+            save_config(self._cfg)
+            self._refresh_update_badge()
+
+    def open_update_dialog(self, open_browser: bool = True) -> None:
+        if self._update_result is None or not self._update_result.has_update:
+            return
+        dlg = UpdateDialog(self._update_result, self._cfg.language, self, open_browser=open_browser)
+        dlg.exec()
+        if dlg.action == "skip":
+            self._on_update_skipped(self._update_result.latest_version)
+
     # --- Settings & About ---
     def open_about(self) -> None:
         dlg = AboutDialog(self._cfg.language, self)
+        dlg.updateFound.connect(lambda res: self._apply_update_found(res, prompt_user=False))
+        dlg.updateSkipped.connect(self._on_update_skipped)
         dlg.exec()
 
     def open_settings(self) -> None:
@@ -1720,6 +1805,7 @@ class OsuMusicPlayerWindow(QMainWindow):
     def closeEvent(self, event) -> None:  # noqa: N802
         save_config(self._cfg)
         self._audio.cleanup()
+        self._update_runner.cancel()
         if self._scan_thread is not None and self._scan_thread.isRunning():
             self._scan_thread.quit()
             self._scan_thread.wait(1500)

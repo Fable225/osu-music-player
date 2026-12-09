@@ -4,6 +4,7 @@ from __future__ import annotations
 import ctypes
 import json
 import os
+import ssl
 import sys
 import traceback
 
@@ -76,6 +77,11 @@ def _run_bundle_verify(report_path: str) -> int:
     win = OsuMusicPlayerWindow(auto_scan=False)
     win.show()
 
+    try:
+        ssl_ok = ssl.create_default_context() is not None
+    except Exception:
+        ssl_ok = False
+
     report = {
         "frozen": bool(getattr(sys, "frozen", False)),
         "lazer_reader_found": bool(reader_exe and os.path.isfile(reader_exe)),
@@ -85,6 +91,7 @@ def _run_bundle_verify(report_path: str) -> int:
         "alignment_lab_logo_found": os.path.isfile(get_asset_path("alignment_lab_logo.png")),
         "chevron_found": os.path.isfile(get_asset_path("chevron_down.png")),
         "nc_stream_available": NightcoreStreamPlayer().is_available,
+        "ssl_available": ssl_ok,
         "formats": formats,
         "has_mp3": "MP3" in formats,
         "has_ogg": "Ogg" in formats,
@@ -102,6 +109,7 @@ def _run_bundle_verify(report_path: str) -> int:
     ok = (
         report["lazer_reader_found"]
         and report["nc_stream_available"]
+        and report["ssl_available"]
         and report["has_mp3"]
         and report["has_ogg"]
         and report["icon_found"]

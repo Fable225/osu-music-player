@@ -33,6 +33,8 @@ class AppConfig:
     mini_always_on_top: bool = True
     last_song_uid: str = ""
     sort_mode: str = "title"  # "title", "artist", "bpm", "recent"
+    auto_check_updates: bool = True
+    skipped_update_version: str = ""
 
 
 def get_config_path() -> str:

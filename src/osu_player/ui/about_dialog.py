@@ -3,9 +3,9 @@ from __future__ import annotations
 
 import os
 import sys
-from typing import Optional
+from typing import Callable, Optional
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QIcon, QPixmap
 from PySide6.QtWidgets import (
     QDialog,
@@ -21,6 +21,8 @@ from PySide6.QtWidgets import (
 
 from .. import __version__
 from ..i18n import normalize_lang, tr
+from ..updater import UpdateCheckResult
+from .update_dialog import UpdateCheckRunner, UpdateDialog
 
 APP_DISPLAY_NAME = "osu! Music Player"
 APP_AUTHOR = "Fable225"
@@ -84,9 +86,22 @@ def _load_scaled_pixmap(path: str, max_w: int, max_h: int, dpr: float = 2.0) -> 
 class AboutDialog(QDialog):
     """OpenTabletDriver-inspired tabbed About dialog in flat Blue & Black minimalist style."""
 
-    def __init__(self, lang: str = "zh_TW", parent: Optional[QWidget] = None) -> None:
+    updateFound = Signal(object)
+    updateSkipped = Signal(str)
+
+    def __init__(
+        self,
+        lang: str = "zh_TW",
+        parent: Optional[QWidget] = None,
+        check_fn: Optional[Callable[[], UpdateCheckResult]] = None,
+        open_update_dialog: bool = True,
+    ) -> None:
         super().__init__(parent)
         self._lang = normalize_lang(lang)
+        self._check_fn = check_fn
+        self._open_update_dialog = open_update_dialog
+        self._update_runner = UpdateCheckRunner(self)
+        self._update_runner.finished.connect(self._on_update_check_finished)
 
         self.setWindowTitle(tr(self._lang, "about_window_title"))
         self.setModal(True)
@@ -205,6 +220,30 @@ class AboutDialog(QDialog):
                 background: #2f8cff;
             }
             QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; }
+            QPushButton#checkUpdateBtn {
+                background-color: #101929;
+                border: 1px solid #29456b;
+                border-radius: 7px;
+                padding: 6px 14px;
+                color: #8cc4ff;
+                font-size: 12px;
+                font-weight: 600;
+            }
+            QPushButton#checkUpdateBtn:hover {
+                background-color: #2f8cff;
+                border-color: #4da3ff;
+                color: #ffffff;
+            }
+            QPushButton#checkUpdateBtn:disabled {
+                background-color: #121722;
+                border-color: #1e293d;
+                color: #6b7891;
+            }
+            QLabel#updateStatus {
+                color: #9ca7ba;
+                font-size: 11.5px;
+                font-weight: 600;
+            }
             QPushButton#closeBtn {
                 background-color: #161e2e;
                 border: 1px solid #293852;
@@ -232,13 +271,56 @@ class AboutDialog(QDialog):
         root.addWidget(self.tabs, 1)
 
         footer = QHBoxLayout()
-        footer.addStretch(1)
+        footer.setSpacing(10)
+
+        self.btn_check_update = QPushButton(tr(self._lang, "about_btn_check_update"))
+        self.btn_check_update.setObjectName("checkUpdateBtn")
+        self.btn_check_update.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_check_update.clicked.connect(self.start_update_check)
+        footer.addWidget(self.btn_check_update)
+
+        self.lbl_update_status = QLabel("")
+        self.lbl_update_status.setObjectName("updateStatus")
+        footer.addWidget(self.lbl_update_status, 1)
+
         self.btn_close = QPushButton(tr(self._lang, "about_close"))
         self.btn_close.setObjectName("closeBtn")
         self.btn_close.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_close.clicked.connect(self.accept)
         footer.addWidget(self.btn_close)
         root.addLayout(footer)
+
+    def start_update_check(self) -> None:
+        if self._update_runner.is_running:
+            return
+        L = self._lang
+        self.btn_check_update.setEnabled(False)
+        self.lbl_update_status.setStyleSheet("color: #9ca7ba; font-size: 11.5px; font-weight: 600;")
+        self.lbl_update_status.setText(tr(L, "about_update_checking"))
+        self._update_runner.start(current_version=__version__, check_fn=self._check_fn)
+
+    def _on_update_check_finished(self, res: UpdateCheckResult) -> None:
+        L = self._lang
+        self.btn_check_update.setEnabled(True)
+        if res.status == "update_available":
+            self.lbl_update_status.setStyleSheet("color: #4da3ff; font-size: 11.5px; font-weight: 700;")
+            self.lbl_update_status.setText(tr(L, "about_update_found", ver=res.latest_version))
+            self.updateFound.emit(res)
+            if self._open_update_dialog and self.isVisible():
+                dlg = UpdateDialog(res, self._lang, self)
+                dlg.exec()
+                if dlg.action == "skip":
+                    self.updateSkipped.emit(res.latest_version)
+        elif res.status == "up_to_date":
+            self.lbl_update_status.setStyleSheet("color: #4da3ff; font-size: 11.5px; font-weight: 600;")
+            self.lbl_update_status.setText(tr(L, "about_update_latest", ver=res.current_version))
+        else:
+            self.lbl_update_status.setStyleSheet("color: #e06c75; font-size: 11.5px; font-weight: 600;")
+            self.lbl_update_status.setText(tr(L, "about_update_error"))
+
+    def done(self, result: int) -> None:
+        self._update_runner.cancel()
+        super().done(result)
 
     def _build_about_tab(self) -> QWidget:
         L = self._lang
