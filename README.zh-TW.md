@@ -6,7 +6,7 @@
 
 **直接連接本機 `osu!stable` 與 `osu!lazer` 曲庫的極簡藍黑風格 Windows 桌面音樂播放器。**
 
-[![Release](https://img.shields.io/badge/Release-v1.2.0-2f8cff?style=flat-square)](https://github.com/Fable225/osu-music-player/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v1.2.1-2f8cff?style=flat-square)](https://github.com/Fable225/osu-music-player/releases/latest)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20x64-0d111a?style=flat-square)](https://github.com/Fable225/osu-music-player/releases/latest)
 [![osu! Support](https://img.shields.io/badge/osu!-stable%20%26%20lazer-2f8cff?style=flat-square)](#-主要功能)
 [![License](https://img.shields.io/badge/License-MIT-0d111a?style=flat-square)](LICENSE)
@@ -74,8 +74,8 @@ https://github.com/user-attachments/assets/4338b357-c31d-4fc5-8bfe-3a0dec2df5d4
 
 | 版本 | 檔案名稱 | 特色說明 |
 | --- | --- | --- |
-| **極速資料夾版（推薦）** | `OsuMusicPlayer-v1.2.0-win64-FastPortable.zip` | **全程秒開（< 1 秒＋快取秒載曲庫）**。解壓縮後雙擊資料夾內的 `OsuMusicPlayer.exe` 即可使用。 |
-| **單檔版** | `OsuMusicPlayer-v1.2.0-win64-SingleFile.exe` | 單一獨立 `.exe` 方便攜帶（內建啟動畫面；開啟視窗後同樣享有 0.5 秒快取載入曲庫）。 |
+| **極速資料夾版（推薦）** | `OsuMusicPlayer-v1.2.1-win64-FastPortable.zip` | **全程秒開（< 1 秒＋快取秒載曲庫）**。解壓縮後雙擊資料夾內的 `OsuMusicPlayer.exe` 即可使用。 |
+| **單檔版** | `OsuMusicPlayer-v1.2.1-win64-SingleFile.exe` | 單一獨立 `.exe` 方便攜帶（內建啟動畫面；開啟視窗後同樣享有 0.5 秒快取載入曲庫）。 |
 
 > **說明**：兩個版本皆已內嵌完整的 Qt、FFmpeg 與 `osu!lazer` Realm 讀取元件，無需額外安裝環境。
 

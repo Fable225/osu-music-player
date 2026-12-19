@@ -163,6 +163,7 @@ class AudioEngine(QObject):
         autoplay: bool = True,
     ) -> None:
         self._session_gen += 1
+        was_playing = self._is_playing
         self._tracker.set_timing_points(timing_points, fallback_bpm=fallback_bpm)
         self._fallback_duration_ms = max(0, fallback_duration_ms)
         self._duration_ms = 0
@@ -177,6 +178,8 @@ class AudioEngine(QObject):
         self._using_nc_stream = False
 
         if not audio_path or not os.path.isfile(audio_path):
+            if was_playing:
+                self.playbackStateChanged.emit(False)
             self.errorOccurred.emit(audio_path or "")
             self.bpmUpdated.emit(self._tracker.sample(0.0, self.playback_rate))
             return
@@ -185,6 +188,8 @@ class AudioEngine(QObject):
             self._start_nc_or_fallback(audio_path, start_bm_ms=0, autoplay=autoplay)
         else:
             self._load_direct_source(audio_path, rate=self._playback_rate, seek_bm_ms=0, autoplay=autoplay)
+            if not autoplay and was_playing:
+                self.playbackStateChanged.emit(False)
 
         self.bpmUpdated.emit(self._tracker.sample(0.0, self.playback_rate))
 
@@ -219,10 +224,14 @@ class AudioEngine(QObject):
 
         self._pending_autoplay = autoplay
         self._pending_seek_beatmap_ms = max(0, seek_bm_ms)
+        self._last_pos_ms = float(self._pending_seek_beatmap_ms)
+        self._last_pos_ts = time.perf_counter()
         self._player_source_path = path
         self._player.setSource(QUrl.fromLocalFile(path))
         self._player.setPlaybackRate(rate)
-        if autoplay:
+        # Only play immediately if starting from 0; if seeking mid-track, let LoadedMedia seek first
+        # so the track intro doesn't briefly blip before jumping!
+        if autoplay and self._pending_seek_beatmap_ms == 0:
             self._player.play()
 
     def set_speed_mode(self, mode: str) -> None:
@@ -290,16 +299,39 @@ class AudioEngine(QObject):
         self.bpmUpdated.emit(self._tracker.sample(self._interpolated_position_ms(), self.playback_rate))
 
     def play(self) -> None:
-        if self._using_nc_stream:
-            self._hard_silence_qplayer()
-            self._apply_volume()
-            self._nc_stream.play()
+        if not self._current_path or not os.path.isfile(self._current_path):
             return
-        if self._current_path and os.path.isfile(self._current_path):
-            self._hard_silence_nc_stream()
-            self._apply_volume()
-            self._player.setPlaybackRate(self._playback_rate)
-            self._player.play()
+        if self._nightcore_enabled:
+            if self._using_nc_stream and self._nc_stream._sink is not None:
+                self._hard_silence_qplayer()
+                self._apply_volume()
+                self._nc_stream.play()
+                return
+            self._start_nc_or_fallback(
+                self._current_path,
+                start_bm_ms=int(self._last_pos_ms),
+                autoplay=True,
+            )
+            return
+        self._hard_silence_nc_stream()
+        self._using_nc_stream = False
+        if self._player_source_path != self._current_path:
+            self._load_direct_source(
+                self._current_path,
+                rate=self._playback_rate,
+                seek_bm_ms=int(self._last_pos_ms),
+                autoplay=True,
+            )
+            return
+        self._apply_volume()
+        self._player.setPlaybackRate(self._playback_rate)
+        if self._pending_seek_beatmap_ms > 0 and self._player.mediaStatus() in (
+            QMediaPlayer.MediaStatus.LoadingMedia,
+            QMediaPlayer.MediaStatus.NoMedia,
+        ):
+            self._pending_autoplay = True
+            return
+        self._player.play()
 
     def pause(self) -> None:
         self._pending_autoplay = False
@@ -315,12 +347,15 @@ class AudioEngine(QObject):
             self.play()
 
     def stop(self) -> None:
+        was_playing = self._is_playing
         self._session_gen += 1
         self._hard_silence_nc_stream()
         self._hard_silence_qplayer()
         self._is_playing = False
         self._last_pos_ms = 0.0
         self._last_pos_ts = time.perf_counter()
+        if was_playing:
+            self.playbackStateChanged.emit(False)
         self.positionChanged.emit(0)
         self.bpmUpdated.emit(self._tracker.sample(0.0, self.playback_rate))
 
@@ -336,7 +371,12 @@ class AudioEngine(QObject):
             self.bpmUpdated.emit(self._tracker.sample(float(pos), self.playback_rate))
             return
 
-        self._player.setPosition(clamped)
+        status = self._player.mediaStatus()
+        if status in (QMediaPlayer.MediaStatus.LoadingMedia, QMediaPlayer.MediaStatus.NoMedia):
+            self._pending_seek_beatmap_ms = clamped
+        else:
+            self._pending_seek_beatmap_ms = 0
+            self._player.setPosition(clamped)
         self._last_pos_ms = float(clamped)
         self._last_pos_ts = time.perf_counter()
         self.positionChanged.emit(clamped)
@@ -353,6 +393,8 @@ class AudioEngine(QObject):
     def _interpolated_position_ms(self) -> float:
         if self._using_nc_stream:
             return float(self._nc_stream.position_ms)
+        if self._pending_seek_beatmap_ms > 0:
+            return float(self._pending_seek_beatmap_ms)
         if not self._is_playing:
             return self._last_pos_ms
         elapsed_ms = (time.perf_counter() - self._last_pos_ts) * 1000.0 * self.playback_rate
@@ -364,14 +406,16 @@ class AudioEngine(QObject):
 
     # --- QMediaPlayer handlers (guarded against overlap!) ---
     def _on_player_pos(self, pos: int) -> None:
-        if self._using_nc_stream:
+        if self._using_nc_stream or not self._player_source_path:
+            return
+        if self._pending_seek_beatmap_ms > 0:
             return
         self._last_pos_ms = float(pos)
         self._last_pos_ts = time.perf_counter()
         self.positionChanged.emit(pos)
 
     def _on_player_dur(self, dur: int) -> None:
-        if self._using_nc_stream:
+        if self._using_nc_stream or not self._player_source_path:
             return
         if dur > 0:
             self._duration_ms = dur
@@ -383,16 +427,21 @@ class AudioEngine(QObject):
             if state == QMediaPlayer.PlaybackState.PlayingState:
                 self._hard_silence_qplayer()
             return
+        if not self._player_source_path:
+            return
         playing = state == QMediaPlayer.PlaybackState.PlayingState
         self._is_playing = playing
-        self._last_pos_ms = float(self._player.position())
-        self._last_pos_ts = time.perf_counter()
+        if self._pending_seek_beatmap_ms == 0:
+            self._last_pos_ms = float(self._player.position())
+            self._last_pos_ts = time.perf_counter()
         self.playbackStateChanged.emit(playing)
 
     def _on_media_status(self, status: QMediaPlayer.MediaStatus) -> None:
         if self._using_nc_stream:
             if status in (QMediaPlayer.MediaStatus.LoadedMedia, QMediaPlayer.MediaStatus.BufferedMedia):
                 self._hard_silence_qplayer()
+            return
+        if not self._player_source_path:
             return
         if status == QMediaPlayer.MediaStatus.LoadedMedia:
             self._player.setPlaybackRate(self._playback_rate)
@@ -402,6 +451,7 @@ class AudioEngine(QObject):
                 self._player.setPosition(target)
                 self._last_pos_ms = float(target)
                 self._last_pos_ts = time.perf_counter()
+                self.positionChanged.emit(target)
             if self._pending_autoplay and not self._is_playing:
                 self._pending_autoplay = False
                 self._player.play()
@@ -410,7 +460,7 @@ class AudioEngine(QObject):
             self.trackFinished.emit()
 
     def _on_error(self, error: QMediaPlayer.Error, err_str: str) -> None:
-        if self._using_nc_stream:
+        if self._using_nc_stream or not self._player_source_path:
             return
         if error != QMediaPlayer.Error.NoError:
             self.errorOccurred.emit(err_str)

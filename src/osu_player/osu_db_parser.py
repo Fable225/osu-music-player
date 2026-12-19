@@ -1,6 +1,7 @@
 """Binary parsers for osu!stable osu!.db & collection.db, plus direct Songs/ folder scanner."""
 from __future__ import annotations
 
+import math
 import os
 import struct
 from typing import Callable, Dict, List, Optional, Set, Tuple
@@ -88,6 +89,8 @@ class _BinaryReader:
             raise ValueError(f"Unexpected osu! string flag 0x{flag:02x} at offset {self.pos - 1}")
         byte_len = self.read_uleb128()
         end = self.pos + byte_len
+        if end > self.length:
+            raise ValueError(f"Truncated osu! string (need {byte_len} bytes at {self.pos}, len={self.length})")
         raw = self.data[self.pos:end]
         self.pos = end
         return raw.decode("utf-8", errors="replace")
@@ -111,7 +114,8 @@ def _skip_star_rating_dict(r: _BinaryReader, osu_version: int) -> float:
             # Fallback by version if unexpected marker
             stars = r.read_single() if osu_version >= 20250107 else r.read_double()
         if mods == 0:
-            nomod_sr = float(stars)
+            s_val = float(stars)
+            nomod_sr = s_val if math.isfinite(s_val) else 0.0
     return nomod_sr
 
 
@@ -204,11 +208,16 @@ def parse_osu_db(
 
         tp_count = r.read_int32()
         uninherited_tps: List[TimingPoint] = []
-        for _ in range(tp_count):
+        for _ in range(max(0, tp_count)):
             bpm_ms = r.read_double()
             offset_ms = r.read_double()
             not_inherited = r.read_bool()
-            if not_inherited and 0.5 <= bpm_ms <= 600000.0:
+            if (
+                not_inherited
+                and math.isfinite(bpm_ms)
+                and math.isfinite(offset_ms)
+                and 6.0 <= bpm_ms <= 600000.0
+            ):
                 uninherited_tps.append(TimingPoint(offset_ms=offset_ms, beat_length=bpm_ms, meter=4))
 
         beatmap_id = r.read_int32()
@@ -236,7 +245,8 @@ def parse_osu_db(
         if not folder_name or not audio_filename:
             continue
 
-        folder_path = os.path.join(songs_dir, folder_name.strip())
+        raw_folder = os.path.join(songs_dir, folder_name)
+        folder_path = raw_folder if os.path.isdir(raw_folder) else os.path.join(songs_dir, folder_name.strip())
         audio_path = os.path.join(folder_path, audio_filename)
         osu_path = os.path.join(folder_path, osu_filename) if osu_filename else ""
 

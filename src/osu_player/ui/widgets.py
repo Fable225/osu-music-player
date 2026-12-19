@@ -568,31 +568,37 @@ class LiveBpmHudWidget(QWidget):
         sub_font = QFont("Microsoft JhengHei UI", 9)
         painter.setFont(sub_font)
         painter.setPen(TEXT_SECONDARY)
+        sub_max_w = max(40.0, rect.width() - text_x - 16)
+        sub_elided = QFontMetrics(sub_font).elidedText(
+            "  ·  ".join(sub_parts), Qt.TextElideMode.ElideRight, int(sub_max_w)
+        )
         painter.drawText(
-            QRectF(text_x, rect.top() + 46, rect.width() - text_x - 16, 26),
+            QRectF(text_x, rect.top() + 46, sub_max_w, 26),
             Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
-            "  ·  ".join(sub_parts),
+            sub_elided,
         )
 
-        # Minimalist measure dots on right
+        # Minimalist measure dots on right (skip if overlapping BPM readout on narrow windows)
         if snap.has_bpm and rect.width() > 300:
             dots = min(max(1, snap.meter), 8)
             dot_spacing = 14.0
             start_x = rect.right() - 20.0 - (dots - 1) * dot_spacing
-            dot_y = rect.top() + 27.0
-            active_dot = snap.beat_in_measure % dots
-            for i in range(dots):
-                dx = start_x + i * dot_spacing
-                is_active = self._is_playing and (i == active_dot)
-                if is_active:
-                    c = ACCENT_BLUE_LIGHT if i == 0 else ACCENT_BLUE
-                    r_dot = 4.4 + pulse * 1.4
-                    painter.setBrush(c)
-                else:
-                    painter.setBrush(QColor(255, 255, 255, 58 if i == 0 else 28))
-                    r_dot = 3.5 if i == 0 else 3.0
-                painter.setPen(Qt.PenStyle.NoPen)
-                painter.drawEllipse(QPointF(dx, dot_y), r_dot, r_dot)
+            bpm_right_edge = text_x + bpm_w + (104.0 if self._is_nc else 58.0)
+            if start_x > bpm_right_edge + 10.0:
+                dot_y = rect.top() + 27.0
+                active_dot = snap.beat_in_measure % dots
+                for i in range(dots):
+                    dx = start_x + i * dot_spacing
+                    is_active = self._is_playing and (i == active_dot)
+                    if is_active:
+                        c = ACCENT_BLUE_LIGHT if i == 0 else ACCENT_BLUE
+                        r_dot = 4.4 + pulse * 1.4
+                        painter.setBrush(c)
+                    else:
+                        painter.setBrush(QColor(255, 255, 255, 58 if i == 0 else 28))
+                        r_dot = 3.5 if i == 0 else 3.0
+                    painter.setPen(Qt.PenStyle.NoPen)
+                    painter.drawEllipse(QPointF(dx, dot_y), r_dot, r_dot)
 
 
 class MiniBpmPillWidget(QWidget):
@@ -615,6 +621,11 @@ class MiniBpmPillWidget(QWidget):
         self._snapshot = snapshot
         self._is_playing = is_playing
         self._is_nc = is_nc
+        bpm_txt = format_bpm(snapshot.effective_bpm) if snapshot.has_bpm else "---"
+        suffix = " BPM · NC" if is_nc else " BPM"
+        needed = max(112, QFontMetrics(QFont("Segoe UI", 9, QFont.Weight.Bold)).horizontalAdvance(f"{bpm_txt}{suffix}") + 36)
+        if abs(self.minimumWidth() - needed) >= 4:
+            self.setMinimumWidth(needed)
         self.update()
 
     def paintEvent(self, event) -> None:  # noqa: N802
@@ -662,6 +673,7 @@ class BpmSeekBarWidget(QWidget):
         self._dragging = False
         self._hover_x = -1.0
         self._nc_mode = False
+        self._playback_rate = 1.0
         self.setFixedHeight(16 if compact else 24)
         self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -669,6 +681,12 @@ class BpmSeekBarWidget(QWidget):
     def set_nc_mode(self, nc: bool) -> None:
         if self._nc_mode != nc:
             self._nc_mode = nc
+            self.update()
+
+    def set_playback_rate(self, rate: float) -> None:
+        r = rate if (math.isfinite(rate) and rate > 0) else 1.0
+        if abs(self._playback_rate - r) >= 0.005:
+            self._playback_rate = r
             self.update()
 
     def set_duration(self, duration_ms: int) -> None:
@@ -714,8 +732,8 @@ class BpmSeekBarWidget(QWidget):
                         cur_bpm = b
                     else:
                         break
-                if self._nc_mode:
-                    cur_bpm *= 1.5
+                rate = 1.5 if self._nc_mode else self._playback_rate
+                cur_bpm *= rate
                 bpm_hint = f" · {format_bpm(cur_bpm)} BPM"
             QToolTip.showText(event.globalPosition().toPoint(), f"{format_time_ms(hover_ms)}{bpm_hint}", self)
         self.update()

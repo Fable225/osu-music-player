@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import threading
 from typing import Callable, Dict, List, Optional
 
 from .detector import (
@@ -29,6 +30,9 @@ from .osu_parser import (
     resolve_lazer_asset,
     resolve_stable_asset,
 )
+
+
+_LIBRARY_DATA_LOCK = threading.RLock()
 
 
 def _resolve_diff_bg_filenames(song: SongItem, diff: DifficultyTrack, filenames: List[str]) -> List[str]:
@@ -168,6 +172,11 @@ def discover_song_backgrounds(song: SongItem) -> List[str]:
 
 def enrich_difficulty(song: SongItem, diff: Optional[DifficultyTrack] = None) -> None:
     """Lazily parse the difficulty's .osu file for exact [TimingPoints] (with meter) & all [Events] BGs."""
+    with _LIBRARY_DATA_LOCK:
+        _enrich_difficulty_locked(song, diff=diff)
+
+
+def _enrich_difficulty_locked(song: SongItem, diff: Optional[DifficultyTrack] = None) -> None:
     target = diff or song.active_diff
     if target is not None and not target.osu_parsed:
         target.osu_parsed = True
@@ -341,7 +350,8 @@ def scan_library(
                 lazer_count=len(lazer_songs),
                 warnings=warnings,
             )
-            save_library_cache(stable_fp, lazer_fp, res)
+            with _LIBRARY_DATA_LOCK:
+                save_library_cache(stable_fp, lazer_fp, res)
             return res
 
     # Full fresh scan
@@ -372,5 +382,6 @@ def scan_library(
         warnings=warnings,
     )
     if use_cache:
-        save_library_cache(stable_fp, lazer_fp, res)
+        with _LIBRARY_DATA_LOCK:
+            save_library_cache(stable_fp, lazer_fp, res)
     return res

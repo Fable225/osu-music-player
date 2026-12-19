@@ -37,10 +37,18 @@ class BpmTracker:
         self._distinct_segments: List[Tuple[float, float]] = []  # (offset_ms, bpm) where BPM actually changes
 
     def set_timing_points(self, timing_points: List[TimingPoint], fallback_bpm: float = 0.0) -> None:
-        self._tps = [tp for tp in timing_points if tp.beat_length > 0]
+        self._tps = [
+            tp
+            for tp in timing_points
+            if math.isfinite(tp.offset_ms)
+            and math.isfinite(tp.beat_length)
+            and 6.0 <= tp.beat_length <= 600000.0
+        ]
         self._tps.sort(key=lambda t: t.offset_ms)
         self._offsets = [tp.offset_ms for tp in self._tps]
-        self._fallback_bpm = fallback_bpm if fallback_bpm > 0 else 0.0
+        self._fallback_bpm = (
+            fallback_bpm if (math.isfinite(fallback_bpm) and 0.1 <= fallback_bpm <= 10000.0) else 0.0
+        )
 
         self._distinct_segments = []
         if self._tps:
@@ -62,7 +70,9 @@ class BpmTracker:
         return self._distinct_segments
 
     def sample(self, position_ms: float, playback_rate: float = 1.0) -> BpmSnapshot:
-        rate = playback_rate if playback_rate > 0 else 1.0
+        if not math.isfinite(position_ms):
+            position_ms = 0.0
+        rate = playback_rate if (math.isfinite(playback_rate) and playback_rate > 0) else 1.0
 
         if not self._tps:
             if self._fallback_bpm > 0:
@@ -126,7 +136,7 @@ class BpmTracker:
 
 def format_bpm(bpm: float) -> str:
     """Format BPM cleanly: integer when close to whole number, else 1 decimal place."""
-    if bpm <= 0:
+    if not math.isfinite(bpm) or bpm <= 0:
         return "---"
     rounded = round(bpm)
     if abs(bpm - rounded) < 0.05:

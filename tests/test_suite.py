@@ -4,7 +4,9 @@ from __future__ import annotations
 import hashlib
 import http.server
 import json
+import math
 import os
+import re
 import shutil
 import socketserver
 import struct
@@ -12,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 
 import imageio_ffmpeg
 from PIL import Image, ImageDraw, ImageFilter
@@ -24,13 +27,22 @@ if SRC_DIR not in sys.path:
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication
 
+from osu_player import i18n
+from osu_player.audio_engine import AudioEngine
 from osu_player.bpm_tracker import BpmTracker, format_bpm
-from osu_player.detector import AppConfig
+from osu_player.detector import (
+    AppConfig,
+    get_config_path,
+    is_valid_stable_dir,
+    load_config,
+    save_config,
+)
 from osu_player.lazer_loader import load_lazer_library
 import osu_player.library as library_mod
 from osu_player.library import enrich_difficulty, scan_library
 from osu_player.library_cache import clear_library_cache, get_library_cache_path
 from osu_player.models import TimingPoint
+from osu_player.nc_streamer import NightcoreStreamPlayer
 from osu_player.osu_db_parser import parse_collection_db, parse_osu_db, scan_songs_folder
 from osu_player.osu_parser import parse_osu_backgrounds, parse_osu_file
 from osu_player.ui.about_dialog import AboutDialog
@@ -678,6 +690,133 @@ def test_updater_logic_and_http_mock() -> None:
     print("[PASS] GitHub update checker SemVer, sanitization, mock API & rate-limit fallback tests")
 
 
+def test_regression_fixes(tmp_dir: str) -> None:
+    # 1. i18n key & placeholder parity across all supported languages
+    base_keys = set(i18n._STRINGS["zh_TW"].keys())
+    ph_re = re.compile(r"\{([a-zA-Z0-9_]+)(?::[^}]*)?\}")
+    for lang, table in i18n._STRINGS.items():
+        assert set(table.keys()) == base_keys, f"i18n key mismatch for {lang}"
+        for k in base_keys:
+            assert set(ph_re.findall(table[k])) == set(ph_re.findall(i18n._STRINGS["zh_TW"][k])), (lang, k)
+
+    # 2. Detector must reject Velopack & Squirrel osu!lazer install dirs as osu!stable
+    velopack_dir = os.path.join(tmp_dir, "osulazer_velopack")
+    os.makedirs(os.path.join(velopack_dir, "current"), exist_ok=True)
+    open(os.path.join(velopack_dir, "osu!.exe"), "wb").close()
+    open(os.path.join(velopack_dir, "current", "osu.Game.dll"), "wb").close()
+    open(os.path.join(velopack_dir, "velopack.log"), "wb").close()
+    assert not is_valid_stable_dir(velopack_dir), "Velopack osulazer dir must NOT match osu!stable!"
+
+    squirrel_dir = os.path.join(tmp_dir, "osulazer_squirrel")
+    os.makedirs(os.path.join(squirrel_dir, "app-2026.1.0"), exist_ok=True)
+    open(os.path.join(squirrel_dir, "osu!.exe"), "wb").close()
+    open(os.path.join(squirrel_dir, "app-2026.1.0", "osu.Game.dll"), "wb").close()
+    assert not is_valid_stable_dir(squirrel_dir), "Squirrel osulazer dir must NOT match osu!stable!"
+
+    # 3. Malformed .osu & non-finite / meme 114514 BPM sanitization
+    weird_osu = os.path.join(tmp_dir, "weird_bpm.osu")
+    with open(weird_osu, "w", encoding="utf-8") as f:
+        f.write(
+            "osu file format v14\n[General]\nAudioFilename: a.mp3\nPreviewTime: inf\n"
+            "[Events]\n0,0,\"bg.jpg\",0,0\n0,0,\"BG.JPG\",0,0\n 0,0,\"indented_fake.jpg\",0,0\n"
+            "[TimingPoints]\nNaN,500,4,1,0,100,1,0\n0,0.52395,4,1,0,100,1,0\n1000,400,4,1,0,100,1,0\n"
+            "[HitObjects]\n100,100,inf,1,0,0:0:0:0:\n"
+        )
+    parsed = parse_osu_file(weird_osu, parse_hitobjects_end=True)
+    assert parsed.background_filenames == ["bg.jpg"], parsed.background_filenames
+    assert parse_osu_backgrounds(weird_osu) == ["bg.jpg"]
+    assert len(parsed.timing_points) == 1 and abs(parsed.timing_points[0].bpm - 150.0) < 0.01
+
+    tr = BpmTracker()
+    tr.set_timing_points(
+        [
+            TimingPoint(offset_ms=float("nan"), beat_length=500.0, meter=4),
+            TimingPoint(offset_ms=0.0, beat_length=1e-9, meter=4),
+            TimingPoint(offset_ms=0.0, beat_length=float("inf"), meter=4),
+        ],
+        fallback_bpm=float("nan"),
+    )
+    snap = tr.sample(500.0, 1.0)
+    assert not snap.has_bpm and format_bpm(float("nan")) == "---" and format_bpm(float("inf")) == "---"
+
+    # 4. Malformed config.json type coercion & atomic save_config
+    cfg_path = get_config_path()
+    os.makedirs(os.path.dirname(cfg_path), exist_ok=True)
+    with open(cfg_path, "w", encoding="utf-8") as f:
+        json.dump({"volume": "bad", "bg_blur_strength": None, "bg_dim_percent": 999, "language": 42, "speed_mode": None}, f)
+    loaded = load_config()
+    assert loaded.volume == 75 and loaded.bg_blur_strength == 0 and loaded.bg_dim_percent == 75
+    assert loaded.language == "zh_TW" and loaded.speed_mode == "normal"
+    save_config(loaded)
+    assert os.path.isfile(cfg_path) and not os.path.exists(cfg_path + ".tmp")
+
+    # 5. Low-sample-rate (8kHz mono) NightcoreStreamPlayer upsampling + AudioEngine lifecycle
+    app = QApplication.instance() or QApplication([])
+    low_wav = os.path.join(tmp_dir, "low_8k_mono.wav")
+    ff = imageio_ffmpeg.get_ffmpeg_exe()
+    subprocess.run(
+        [ff, "-y", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=8000:duration=2.0", "-ac", "1", "-ar", "8000", low_wav],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    nc = NightcoreStreamPlayer()
+    assert nc.open_and_start(low_wav, start_beatmap_ms=0, autoplay=False)
+    nc._decode_until_buffered(target_bytes=1024 * 1024)
+    assert len(nc._pcm_queue) >= int(44100 * 4 * (2.0 / 1.5) * 0.85), f"Truncated 8kHz NC decode: {len(nc._pcm_queue)}"
+    nc.close()
+
+    std_mp3 = os.path.join(tmp_dir, "life.mp3")
+    _make_audio(std_mp3, "mp3", freq=440, duration_s=3)
+    eng = AudioEngine()
+    eng.set_volume(0)
+    eng.set_muted(True)
+    states: list[bool] = []
+    eng.playbackStateChanged.connect(lambda p: states.append(p))
+
+    # stop() -> play() recovers in both Normal and NC modes
+    eng.load_track(std_mp3, [TimingPoint(0.0, 500.0, 4)], fallback_duration_ms=3000, autoplay=True)
+    for _ in range(15):
+        app.processEvents()
+        time.sleep(0.02)
+    eng.stop()
+    app.processEvents()
+    eng.play()
+    for _ in range(15):
+        app.processEvents()
+        time.sleep(0.02)
+    assert eng.is_playing, "play() after stop() failed in normal mode"
+
+    eng.set_speed_mode("nc")
+    app.processEvents()
+    eng.stop()
+    app.processEvents()
+    eng.play()
+    for _ in range(10):
+        app.processEvents()
+        time.sleep(0.02)
+    assert eng.is_playing, "play() after stop() failed in NC mode"
+
+    # Loading missing file while playing emits playbackStateChanged(False)
+    states.clear()
+    eng.load_track(os.path.join(tmp_dir, "missing.mp3"), [], autoplay=True)
+    app.processEvents()
+    assert not eng.is_playing and False in states, f"Missing file left stale playing state: {states}"
+
+    # Immediate seek right after load_track(autoplay=False) -> play() preserves seek target
+    eng.set_speed_mode("normal")
+    eng.load_track(std_mp3, [TimingPoint(0.0, 500.0, 4)], fallback_duration_ms=3000, autoplay=False)
+    eng.seek(1800)
+    eng.play()
+    for _ in range(25):
+        app.processEvents()
+        time.sleep(0.02)
+    assert eng.position_ms >= 1400, f"Immediate seek lost during loading: {eng.position_ms}ms"
+    eng.cleanup()
+
+    print("[PASS] Regression tests (Velopack detector, BPM/config fuzzing, low-SR NC, AudioEngine lifecycle)")
+
+
 def test_gui_and_capture_screenshots(stable_root: str, lazer_dir: str, out_dir: str) -> None:
     app = QApplication.instance() or QApplication([])
     cfg = AppConfig(
@@ -807,6 +946,16 @@ def test_gui_and_capture_screenshots(stable_root: str, lazer_dir: str, out_dir: 
     def step5() -> None:
         assert win._mini_mode, "Shrinking window below threshold should auto-switch to minimalist player!"
         win.set_mini_mode(False)
+        # Also verify wide-short (1100x280) expand never traps window below min height
+        win.resize(1100, 280)
+        app.processEvents()
+        assert win._mini_mode
+        win.set_mini_mode(False)
+        app.processEvents()
+        assert not win._mini_mode and win.height() >= 350, f"Wide-short trap: {win.width()}x{win.height()}"
+        # Verify seekbar playback_rate syncs in DT 1.5x mode
+        win._set_speed_mode("dt")
+        assert abs(win.seek_bar._playback_rate - 1.5) < 0.01
         dlg = SettingsDialog(cfg, win)
         dlg.show()
         QTimer.singleShot(250, lambda: step6(dlg))
@@ -914,6 +1063,7 @@ if __name__ == "__main__":
         l_dir = test_lazer_end_to_end(tmp)
         test_library_cache_and_incremental_refresh(s_root, l_dir)
         test_updater_logic_and_http_mock()
+        test_regression_fixes(tmp)
         shot_dir = os.path.join(PROJECT_ROOT, "tests", "screenshots")
         test_gui_and_capture_screenshots(s_root, l_dir, shot_dir)
         print("ALL TESTS PASSED!")

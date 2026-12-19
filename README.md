@@ -6,7 +6,7 @@
 
 **A minimalist Windows desktop music player connecting directly to your local `osu!stable` and `osu!lazer` libraries.**
 
-[![Release](https://img.shields.io/badge/Release-v1.2.0-2f8cff?style=flat-square)](https://github.com/Fable225/osu-music-player/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v1.2.1-2f8cff?style=flat-square)](https://github.com/Fable225/osu-music-player/releases/latest)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20x64-0d111a?style=flat-square)](https://github.com/Fable225/osu-music-player/releases/latest)
 [![osu! Support](https://img.shields.io/badge/osu!-stable%20%26%20lazer-2f8cff?style=flat-square)](#-features)
 [![License](https://img.shields.io/badge/License-MIT-0d111a?style=flat-square)](LICENSE)
@@ -74,8 +74,8 @@ Download the latest Windows x64 build from [**GitHub Releases**](https://github.
 
 | Edition | File | Best For |
 | --- | --- | --- |
-| **Fast Portable Folder Edition (Recommended)** | `OsuMusicPlayer-v1.2.0-win64-FastPortable.zip` | **Instant launch** (< 1s startup + cached library). Unzip anywhere and run `OsuMusicPlayer.exe`. |
-| **Single-File Edition** | `OsuMusicPlayer-v1.2.0-win64-SingleFile.exe` | One self-contained `.exe` with startup splash screen (uses the same instant library cache once unpacked). |
+| **Fast Portable Folder Edition (Recommended)** | `OsuMusicPlayer-v1.2.1-win64-FastPortable.zip` | **Instant launch** (< 1s startup + cached library). Unzip anywhere and run `OsuMusicPlayer.exe`. |
+| **Single-File Edition** | `OsuMusicPlayer-v1.2.1-win64-SingleFile.exe` | One self-contained `.exe` with startup splash screen (uses the same instant library cache once unpacked). |
 
 > **Note**: Both editions include all required Qt, FFmpeg, and osu!lazer Realm reader components out of the box.
 

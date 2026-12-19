@@ -1,6 +1,7 @@
 """Data models for osu! stable & osu! lazer music library."""
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Set, Tuple
@@ -15,7 +16,7 @@ class TimingPoint:
 
     @property
     def bpm(self) -> float:
-        if self.beat_length <= 0:
+        if not math.isfinite(self.beat_length) or self.beat_length <= 0:
             return 0.0
         return 60000.0 / self.beat_length
 
@@ -195,6 +196,8 @@ class SongItem:
             self.bpm_main = bpms[0]
 
     def bpm_summary_text(self) -> str:
+        if not (math.isfinite(self.bpm_max) and math.isfinite(self.bpm_min) and math.isfinite(self.bpm_main)):
+            return "—"
         if self.bpm_max <= 0:
             return "—"
         if abs(self.bpm_max - self.bpm_min) < 0.5:

@@ -56,15 +56,17 @@ def _clean_quoted_filename(val: str) -> str:
     return s.strip()
 
 
-def _parse_event_background(line: str) -> Optional[str]:
+def _parse_event_background(raw_line: str) -> Optional[str]:
     """Parse an [Events] line and return background filename if it's a background event."""
     # Background events in osu!:
     # 0,0,"bg.jpg",0,0
     # 0,0,bg.jpg
     # Background,0,"bg.jpg",0,0
-    # Note: filenames themselves may contain commas inside quotes!
-    s = line.strip()
-    if not s or s.startswith("//") or s.startswith(" ") or s.startswith("_"):
+    # Note: indented storyboard sub-commands start with leading space or '_' and are NOT backgrounds!
+    if not raw_line or raw_line[0] in (" ", "\t", "_"):
+        return None
+    s = raw_line.strip()
+    if not s or s.startswith("//"):
         return None
     parts = _split_csv_quoted(s)
     if len(parts) < 3:
@@ -105,6 +107,7 @@ def parse_osu_file(path: str, parse_hitobjects_end: bool = False) -> ParsedOsuFi
 
     section = ""
     raw_tps: List[TimingPoint] = []
+    seen_bgs_lower: set[str] = set()
     last_hit_line = ""
 
     for raw_line in text.splitlines():
@@ -125,8 +128,10 @@ def parse_osu_file(path: str, parse_hitobjects_end: bool = False) -> ParsedOsuFi
                 result.audio_filename = v
             elif k == "previewtime":
                 try:
-                    result.preview_time = int(float(v))
-                except ValueError:
+                    pv = float(v)
+                    if math.isfinite(pv):
+                        result.preview_time = int(pv)
+                except (ValueError, OverflowError):
                     pass
             elif k == "mode":
                 try:
@@ -168,11 +173,13 @@ def parse_osu_file(path: str, parse_hitobjects_end: bool = False) -> ParsedOsuFi
                     pass
 
         elif section == "events":
-            bg = _parse_event_background(line)
+            bg = _parse_event_background(raw_line)
             if bg:
+                key = bg.replace("\\", "/").lower()
                 if not result.background_filename:
                     result.background_filename = bg
-                if bg not in result.background_filenames:
+                if key not in seen_bgs_lower:
+                    seen_bgs_lower.add(key)
                     result.background_filenames.append(bg)
 
         elif section == "timingpoints":
@@ -192,25 +199,28 @@ def parse_osu_file(path: str, parse_hitobjects_end: bool = False) -> ParsedOsuFi
             # In older formats (<7 fields), positive beatLength means uninherited.
             if len(parts) >= 7 and parts[6].strip() != "":
                 try:
-                    uninherited = int(float(parts[6].strip())) != 0
-                except ValueError:
+                    uval = float(parts[6].strip())
+                    uninherited = math.isfinite(uval) and int(uval) != 0
+                except (ValueError, OverflowError):
                     uninherited = beat_length > 0
             else:
                 uninherited = beat_length > 0
 
             if not uninherited or beat_length <= 0:
                 continue
-            # Sanity clamp (ignore corrupted/extreme 0.0001ms SV gimmick lines)
-            if beat_length < 0.5 or beat_length > 600000.0:
+            # Sanity clamp (0.1..10,000 BPM: ignores meme/corrupted SV gimmick red lines like 114514 BPM)
+            if beat_length < 6.0 or beat_length > 600000.0:
                 continue
 
             meter = 4
             if len(parts) >= 3 and parts[2].strip() != "":
                 try:
-                    m = int(float(parts[2].strip()))
-                    if 1 <= m <= 16:
-                        meter = m
-                except ValueError:
+                    mv = float(parts[2].strip())
+                    if math.isfinite(mv):
+                        m = int(mv)
+                        if 1 <= m <= 16:
+                            meter = m
+                except (ValueError, OverflowError):
                     pass
 
             raw_tps.append(TimingPoint(offset_ms=offset_ms, beat_length=beat_length, meter=meter))
@@ -237,8 +247,10 @@ def parse_osu_file(path: str, parse_hitobjects_end: bool = False) -> ParsedOsuFi
         parts = last_hit_line.split(",")
         if len(parts) >= 3:
             try:
-                result.last_object_time_ms = int(float(parts[2].strip()))
-            except ValueError:
+                tv = float(parts[2].strip())
+                if math.isfinite(tv) and tv >= 0:
+                    result.last_object_time_ms = int(tv)
+            except (ValueError, OverflowError):
                 pass
 
     return result
@@ -265,7 +277,7 @@ def parse_osu_backgrounds(path: str) -> List[str]:
             in_events = sec == "events"
             continue
         if in_events:
-            bg = _parse_event_background(line)
+            bg = _parse_event_background(raw_line)
             if bg:
                 key = bg.replace("\\", "/").lower()
                 if key not in seen_lower:

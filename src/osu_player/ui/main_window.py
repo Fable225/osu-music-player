@@ -152,6 +152,10 @@ class OsuMusicPlayerWindow(QMainWindow):
         self._update_result: Optional[UpdateCheckResult] = None
         self._update_runner = UpdateCheckRunner(self)
         self._update_runner.finished.connect(self._on_auto_update_finished)
+        self._save_cfg_timer = QTimer(self)
+        self._save_cfg_timer.setSingleShot(True)
+        self._save_cfg_timer.setInterval(180)
+        self._save_cfg_timer.timeout.connect(lambda: save_config(self._cfg))
         self._fallback_drag_offset: Optional[QPoint] = None
 
         # Frameless native window so crisp song background covers 100% of the entire .exe!
@@ -1085,7 +1089,11 @@ class OsuMusicPlayerWindow(QMainWindow):
             self._mode_stack.setCurrentIndex(0)
             self._apply_mini_topmost_flag(False)
             if restore_geometry:
-                if self._normal_geometry is not None and self._normal_geometry.width() >= _AUTO_MINI_W:
+                if (
+                    self._normal_geometry is not None
+                    and self._normal_geometry.width() >= _AUTO_MINI_W
+                    and self._normal_geometry.height() >= _AUTO_MINI_H
+                ):
                     self.setGeometry(self._normal_geometry)
                 else:
                     self.resize(1200, 740)
@@ -1112,6 +1120,8 @@ class OsuMusicPlayerWindow(QMainWindow):
             self.setWindowFlags(cur_flags & ~Qt.WindowType.WindowStaysOnTopHint)
         if was_visible:
             self.show()
+            if on_top:
+                self.raise_()
 
     def _toggle_mini_pin(self) -> None:
         self._cfg.mini_always_on_top = not self._cfg.mini_always_on_top
@@ -1301,8 +1311,11 @@ class OsuMusicPlayerWindow(QMainWindow):
         for sb, mk in self._speed_buttons:
             sb.setChecked(mk == mode)
         is_nc = mode == "nc"
+        rate = self._audio.playback_rate
         self.seek_bar.set_nc_mode(is_nc)
+        self.seek_bar.set_playback_rate(rate)
         self.mini_seek_bar.set_nc_mode(is_nc)
+        self.mini_seek_bar.set_playback_rate(rate)
         self.btn_play.set_nc_mode(is_nc)
         self.mini_btn_play.set_nc_mode(is_nc)
 
@@ -1572,7 +1585,11 @@ class OsuMusicPlayerWindow(QMainWindow):
 
     def _jump_to_preview(self) -> None:
         if self._current_song and self._current_song.preview_time_ms > 0:
-            self._audio.seek(self._current_song.preview_time_ms)
+            target = self._current_song.preview_time_ms
+            dur = self._audio.duration_ms
+            if dur > 2000 and target >= dur - 500:
+                target = max(0, dur - 1000)
+            self._audio.seek(target)
             if not self._audio.is_playing:
                 self._audio.play()
 
@@ -1580,7 +1597,8 @@ class OsuMusicPlayerWindow(QMainWindow):
         if self._current_song and self._current_song.active_audio_path:
             target = os.path.normpath(self._current_song.active_audio_path)
             if os.path.isfile(target):
-                subprocess.Popen(["explorer", "/select,", target])
+                # Pass single command line so explorer /select,"..." works even when path contains commas
+                subprocess.Popen(f'explorer.exe /select,"{target}"')
 
     # --- Transport Actions ---
     def _on_play_pause_clicked(self) -> None:
@@ -1674,7 +1692,7 @@ class OsuMusicPlayerWindow(QMainWindow):
             self._audio.set_muted(False)
         self.lbl_vol.setText(f"{value}%")
         self._update_mute_icon()
-        save_config(self._cfg)
+        self._save_cfg_timer.start()
 
     def _toggle_mute(self) -> None:
         self._audio.set_muted(not self._audio.muted)

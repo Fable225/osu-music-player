@@ -47,6 +47,39 @@ def get_config_path() -> str:
     return os.path.join(cfg_dir, "config.json")
 
 
+def _coerce_bool(val, default: bool) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return bool(val)
+    return default
+
+
+def _coerce_int(val, default: int, lo: int, hi: int) -> int:
+    if isinstance(val, bool) or val is None:
+        return default
+    try:
+        return max(lo, min(hi, int(val)))
+    except (TypeError, ValueError):
+        return default
+
+
+def _coerce_float(val, default: float, lo: float, hi: float) -> float:
+    if isinstance(val, bool) or val is None:
+        return default
+    try:
+        f = float(val)
+        if f != f:  # NaN
+            return default
+        return max(lo, min(hi, f))
+    except (TypeError, ValueError):
+        return default
+
+
+def _coerce_str(val, default: str) -> str:
+    return val if isinstance(val, str) else default
+
+
 def load_config() -> AppConfig:
     path = get_config_path()
     if not os.path.isfile(path):
@@ -54,10 +87,30 @@ def load_config() -> AppConfig:
     try:
         with open(path, "r", encoding="utf-8") as f:
             data = json.load(f)
+        if not isinstance(data, dict):
+            return AppConfig()
         cfg = AppConfig()
-        for k, v in data.items():
-            if hasattr(cfg, k):
-                setattr(cfg, k, v)
+        cfg.stable_path = _coerce_str(data.get("stable_path"), cfg.stable_path)
+        cfg.lazer_path = _coerce_str(data.get("lazer_path"), cfg.lazer_path)
+        cfg.enable_stable = _coerce_bool(data.get("enable_stable"), cfg.enable_stable)
+        cfg.enable_lazer = _coerce_bool(data.get("enable_lazer"), cfg.enable_lazer)
+        cfg.volume = _coerce_int(data.get("volume"), cfg.volume, 0, 100)
+        cfg.shuffle = _coerce_bool(data.get("shuffle"), cfg.shuffle)
+        rm = _coerce_str(data.get("repeat_mode"), cfg.repeat_mode)
+        cfg.repeat_mode = rm if rm in ("all", "one", "off") else "all"
+        cfg.playback_rate = _coerce_float(data.get("playback_rate"), cfg.playback_rate, 0.5, 2.0)
+        sm = _coerce_str(data.get("speed_mode"), cfg.speed_mode)
+        cfg.speed_mode = sm if sm in ("ht", "normal", "1.25x", "dt", "nc") else "normal"
+        cfg.language = _coerce_str(data.get("language"), cfg.language) or "zh_TW"
+        cfg.show_romanized_sub = _coerce_bool(data.get("show_romanized_sub"), cfg.show_romanized_sub)
+        cfg.bg_blur_strength = _coerce_int(data.get("bg_blur_strength"), cfg.bg_blur_strength, 0, 40)
+        cfg.bg_dim_percent = _coerce_int(data.get("bg_dim_percent"), cfg.bg_dim_percent, 0, 75)
+        cfg.mini_always_on_top = _coerce_bool(data.get("mini_always_on_top"), cfg.mini_always_on_top)
+        cfg.last_song_uid = _coerce_str(data.get("last_song_uid"), cfg.last_song_uid)
+        sort_m = _coerce_str(data.get("sort_mode"), cfg.sort_mode)
+        cfg.sort_mode = sort_m if sort_m in ("title", "artist", "bpm", "recent") else "title"
+        cfg.auto_check_updates = _coerce_bool(data.get("auto_check_updates"), cfg.auto_check_updates)
+        cfg.skipped_update_version = _coerce_str(data.get("skipped_update_version"), cfg.skipped_update_version)
         return cfg
     except Exception:
         return AppConfig()
@@ -65,12 +118,18 @@ def load_config() -> AppConfig:
 
 def save_config(cfg: AppConfig) -> None:
     path = get_config_path()
+    tmp_path = path + ".tmp"
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "w", encoding="utf-8") as f:
+        with open(tmp_path, "w", encoding="utf-8") as f:
             json.dump(asdict(cfg), f, ensure_ascii=False, indent=2)
+        os.replace(tmp_path, path)
     except OSError:
-        pass
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
 
 
 def _find_running_osu_process_dirs() -> List[str]:
@@ -198,15 +257,41 @@ def _read_registry_osu_dirs() -> List[str]:
     return dirs
 
 
-def is_valid_stable_dir(path: str) -> bool:
-    """True if path is an osu!stable root folder OR a direct Songs/ folder containing beatmaps."""
+def _is_lazer_install_dir(path: str) -> bool:
+    """Return True if `path` is an osu!lazer binary/launcher/data directory (Velopack, Squirrel, or data dir)."""
     if not path or not os.path.isdir(path):
+        return False
+    if os.path.isfile(os.path.join(path, "osu.Game.dll")):
+        return True
+    # Velopack installer layout (%LOCALAPPDATA%\osulazer with stub osu!.exe + current\osu.Game.dll)
+    if os.path.isfile(os.path.join(path, "current", "osu.Game.dll")):
+        return True
+    if os.path.isfile(os.path.join(path, "velopack.log")):
+        return True
+    # osu!lazer user data folder (client.realm + files)
+    if os.path.isfile(os.path.join(path, "client.realm")) and os.path.isdir(os.path.join(path, "files")):
+        return True
+    # Legacy Squirrel installer layout (app-202x.xxx.x\osu.Game.dll)
+    try:
+        for entry in os.scandir(path):
+            if entry.is_dir() and entry.name.lower().startswith("app-"):
+                if os.path.isfile(os.path.join(entry.path, "osu.Game.dll")):
+                    return True
+    except OSError:
+        pass
+    return False
+
+
+def _has_stable_library_content(path: str) -> bool:
+    """True if `path` actually has osu!.db, a Songs directory, custom BeatmapDirectory, or beatmap subfolders."""
+    if not path or not os.path.isdir(path) or _is_lazer_install_dir(path):
         return False
     if os.path.isfile(os.path.join(path, "osu!.db")):
         return True
     if os.path.isdir(os.path.join(path, "Songs")):
         return True
-    if os.path.isfile(os.path.join(path, "osu!.exe")) and not os.path.isfile(os.path.join(path, "osu.Game.dll")):
+    custom_songs = _read_stable_cfg_beatmap_dir(path)
+    if custom_songs and os.path.isdir(custom_songs):
         return True
     # Check if user directly selected a Songs folder (contains subfolders with .osu files)
     try:
@@ -224,6 +309,19 @@ def is_valid_stable_dir(path: str) -> bool:
                     break
     except OSError:
         pass
+    return False
+
+
+def is_valid_stable_dir(path: str) -> bool:
+    """True if path is an osu!stable root folder OR a direct Songs/ folder containing beatmaps."""
+    if not path or not os.path.isdir(path):
+        return False
+    if _is_lazer_install_dir(path):
+        return False
+    if _has_stable_library_content(path):
+        return True
+    if os.path.isfile(os.path.join(path, "osu!.exe")):
+        return True
     return False
 
 
@@ -334,6 +432,7 @@ def detect_osu_stable() -> str:
     candidates.extend(common)
 
     seen = set()
+    fallback_dir = ""
     for path in candidates:
         if not path:
             continue
@@ -342,12 +441,15 @@ def detect_osu_stable() -> str:
         if key in seen:
             continue
         seen.add(key)
-        # Skip osu!lazer binary dir if process was lazer
-        if os.path.isfile(os.path.join(norm, "osu.Game.dll")):
+        # Skip osu!lazer binary/launcher directories (Velopack / Squirrel / direct)
+        if _is_lazer_install_dir(norm):
             continue
-        if is_valid_stable_dir(norm):
+        # Prefer directories that actually contain osu!.db / Songs / beatmaps over bare osu!.exe stubs
+        if _has_stable_library_content(norm):
             return norm
-    return ""
+        if not fallback_dir and is_valid_stable_dir(norm):
+            fallback_dir = norm
+    return fallback_dir
 
 
 def detect_osu_lazer() -> str:

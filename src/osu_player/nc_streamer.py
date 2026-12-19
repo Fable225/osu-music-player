@@ -7,6 +7,7 @@ full-file pre-decoding and zero temporary WAV files on disk.
 from __future__ import annotations
 
 import ctypes
+import math
 import os
 from typing import Optional
 
@@ -365,6 +366,9 @@ class NightcoreStreamPlayer(QObject):
 
         # Create Qt audio sink at universal 44100 Hz Int16 stereo
         dev = QMediaDevices.defaultAudioOutput()
+        if dev.isNull():
+            self.close()
+            return False
         self._sink = QAudioSink(dev, self._audio_fmt, self)
         self._sink.setBufferSize(int(_BYTES_PER_SEC * 0.25))  # 250ms smooth hardware buffer
         self._sink.setVolume(0.0 if self._muted else self._volume_linear)
@@ -421,9 +425,14 @@ class NightcoreStreamPlayer(QObject):
         self._written_bytes_since_anchor = 0
 
         if target_bm_ms > 0:
-            ff.avf.av_seek_frame(self._fmt_ctx, -1, int(target_bm_ms) * 1000, _AVSEEK_FLAG_BACKWARD)
+            r = ff.avf.av_seek_frame(self._fmt_ctx, -1, int(target_bm_ms) * 1000, _AVSEEK_FLAG_BACKWARD)
+            if r < 0 and self._stream_idx >= 0 and self._tb_sec > 0:
+                stream_ts = int((target_bm_ms / 1000.0) / self._tb_sec)
+                ff.avf.av_seek_frame(self._fmt_ctx, self._stream_idx, stream_ts, _AVSEEK_FLAG_BACKWARD)
         else:
-            ff.avf.av_seek_frame(self._fmt_ctx, -1, 0, _AVSEEK_FLAG_BACKWARD)
+            r = ff.avf.av_seek_frame(self._fmt_ctx, -1, 0, _AVSEEK_FLAG_BACKWARD)
+            if r < 0 and self._stream_idx >= 0:
+                ff.avf.av_seek_frame(self._fmt_ctx, self._stream_idx, 0, _AVSEEK_FLAG_BACKWARD)
         ff.avc.avcodec_flush_buffers(self._codec_ctx)
         if self._swr_ctx.value and self._in_sample_fmt >= 0:
             self._init_swr(self._in_sample_fmt)
@@ -469,7 +478,9 @@ class NightcoreStreamPlayer(QObject):
                         return
 
                 if nb > 0 and ext_data:
-                    needed = max(nb * 2 + 256, 4096)
+                    in_sr_nc = max(8000, int(round(self._native_sr * self._pitch_factor)))
+                    ratio = max(2.0, _OUT_SR / float(in_sr_nc))
+                    needed = max(int(math.ceil(nb * ratio)) + 512, 4096)
                     if needed > self._out_max_samples:
                         self._out_max_samples = needed
                         self._out_buf = (ctypes.c_uint8 * (self._out_max_samples * _BYTES_PER_SAMPLE))()
@@ -501,6 +512,11 @@ class NightcoreStreamPlayer(QObject):
         self._sink.reset()
         self._sink.setVolume(0.0 if self._muted else self._volume_linear)
         self._io = self._sink.start()
+        if self._io is None:
+            self._is_playing = False
+            self._is_paused = False
+            self.playbackStateChanged.emit(False)
+            return
         self._written_bytes_since_anchor = 0
         self._is_playing = True
         self._is_paused = False
